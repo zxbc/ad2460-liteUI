@@ -202,7 +202,7 @@ The queue's tick, replay and persistence keep running; normal clicks are
 untouched. The state persists in localStorage (`dragOff`) and is exposed via
 `state().dragOff`.
 
-## 8. Window size and resize (v2.11.1)
+## 8. Window size, resize and slot rows (v2.11.1–v2.11.2)
 
 - Default footprint ~70% of the pre-2.11.1 window: width 224px (measured
   ~230×284 vs the old ~314×401), body font 10px, trimmed paddings, 19px slot
@@ -220,6 +220,10 @@ untouched. The state persists in localStorage (`dragOff`) and is exposed via
   the inline height returns on restore) and `resize: none` — at header-row
   height the corner grip would sit exactly on the header's rightmost button
   and intercept its clicks (harness-proven).
+- **No slot numbers (v2.11.2):** the per-slot number (1..10) was removed —
+  the queue should read as one whole thing, not a blocking step-by-step
+  sequence; execution order (§2) stays internal and FIFO placement is
+  unchanged. Removing the column also frees ~17px of width per row.
 
 ## 9. Diagnostics
 

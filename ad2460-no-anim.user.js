@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AD2460 — Disable UI animations
 // @namespace    https://www.ad2460.com/
-// @version      2.11.1
+// @version      2.11.2
 // @description  Kills every AD2460 UI animation (panels/slides/fades appear instantly) + adds the OMNI-QUEUE: a floating window with 10 slots — drag any interface button into it and the queued actions are replayed on your chosen interval (slider 0–10 min; 0 pauses), with a live countdown, descriptive slot labels, and automatic removal of items whose tick activation succeeded. Production/research/development/facility ORDER buttons re-pick their selected item automatically after a page refresh. A header toggle disables drag registration when the game's own drags (fleet ship dragging) conflict with it.
 // @author       a3dess
 // @match        https://www.ad2460.com/*
@@ -106,6 +106,13 @@
  *   inert. The queue itself (tick, replay, persistence) keeps running; the
  *   state persists in localStorage.
  *
+ * v2.11.2 — slot numbering removed.
+ *
+ *   The per-slot number (1..10) is gone: the queue is one whole thing, the
+ *   execution order is a minor concern and should not read as a blocking,
+ *   step-by-step sequence. Removing the number column also frees ~17px of
+ *   width per row. FIFO placement and tick order are unchanged.
+ *
  * v2.11.1 — smaller default footprint + resizable window.
  *
  *   The window is scaled to ~70% of its 2.11.0 size (width 312 -> 224px,
@@ -120,7 +127,7 @@
 (function () {
 	'use strict';
 
-	var VERSION = '2.11.1';
+	var VERSION = '2.11.2';
 
 	/* ---------- 0. target window + load diagnostics ---------- */
 
@@ -1160,7 +1167,6 @@
 			'.omniq-slot { display: flex; align-items: center; gap: 5px; min-height: 15px; padding: 1px 5px;',
 			'  border-radius: 3px; background: rgba(255,255,255,0.02); border: 1px solid transparent; }',
 			'.omniq-slot.filled { background: rgba(70,110,140,0.12); border-color: #24384a; }',
-			'.omniq-num { flex: none; width: 12px; text-align: right; color: #5a7386; font-size: 9px; }',
 			'.omniq-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
 			'.omniq-slot:not(.filled) .omniq-name { color: #41525f; }',
 			'.omniq-x { flex: none; background: none; border: none; color: #7a93a5; font-size: 11px; line-height: 1;',
@@ -1227,10 +1233,6 @@
 				var row = document.createElement('div');
 				row.className = 'omniq-slot' + (slots[i] ? ' filled' : '');
 				row.setAttribute('data-idx', String(i));
-				var num = document.createElement('span');
-				num.className = 'omniq-num';
-				num.textContent = String(i + 1);
-				row.appendChild(num);
 				var name = document.createElement('span');
 				name.className = 'omniq-name';
 				name.textContent = slots[i] ? slots[i].name : '—';

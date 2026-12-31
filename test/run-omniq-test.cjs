@@ -683,6 +683,19 @@ let out = {}; // module-scoped so the fatal-error catch can dump partial progres
 		await p.waitForTimeout(150);
 		out.sizeRestored = await p.evaluate(() => Math.round(document.getElementById('omniq-win').getBoundingClientRect().height));
 
+		// 10e) v2.11.2: slot numbering removed — the queue reads as one whole
+		//      thing; no per-slot numbers, order stays internal (FIFO placement
+		//      and tick order unchanged).
+		out.noNumbers = await p.evaluate(() => {
+			const rows = Array.from(document.querySelectorAll('#omniq-slots .omniq-slot'));
+			return {
+				numSpans: document.querySelectorAll('.omniq-num').length,
+				anyRowStartsWithDigit: rows.some(r => /^\d/.test(r.textContent.trim())),
+				childCounts: rows.map(r => r.children.length), // 1 = empty (name), 2 = filled (name + x)
+				filledRows: rows.filter(r => r.classList.contains('filled')).length
+			};
+		});
+
 		out.pageErrors = errs;
 	} finally {
 		await browser.close();

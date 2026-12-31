@@ -81,7 +81,7 @@ climbing when you click = the sweep is working).
 ## Repo layout
 
 ```
-ad2460-no-anim.user.js   the userscript (v2.11.1) — install this
+ad2460-no-anim.user.js   the userscript (v2.11.2) — install this
 docs/animation-system.md animation design + fix history
 docs/omni-queue.md       OMNI-QUEUE design + implementation reference
 test/                    headless-Chromium harnesses + probes
