@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AD2460 — Disable UI animations
 // @namespace    https://www.ad2460.com/
-// @version      2.5.0
+// @version      2.5.1
 // @description  Kills every AD2460 UI animation (panels/slides/fades appear instantly) + adds the OMNI-QUEUE: a floating window with 10 slots — drag any interface button into it and the queued actions are replayed once per minute, with a live countdown and descriptive slot labels (the button's real server call, or its location on the page).
 // @author       a3dess
 // @match        https://www.ad2460.com/*
@@ -55,7 +55,7 @@
 (function () {
 	'use strict';
 
-	var VERSION = '2.5.0';
+	var VERSION = '2.5.1';
 
 	/* ---------- 0. target window + load diagnostics ---------- */
 
@@ -519,8 +519,10 @@
  * CSP), the slot instead gets a DESCRIPTIVE LOCATION LABEL: the button's own
  * text with its page context ("section › panel › button"), built from generic
  * DOM heuristics (identifying containers by tag/id/class, nearest heading)
- * that work from either world. The tooltip always shows button + location +
- * call (or why there is none).
+ * that work from either world. The tooltip is a custom div (#omniq-tip) —
+ * never a native title= attribute, which can stick on screen when its anchor
+ * is re-rendered away — and shows button + location + the captured call when
+ * there is one. Internal reasons for a missing call are never displayed.
  *
  * Limitations (by design, for now):
  *  - buttons inside same-page iframes are not reachable (no cross-frame drag);
@@ -564,7 +566,7 @@
 		var nextTickAt = 0;      // ts of the next tick fire; the footer counts down to it
 		var tickTimer = null;
 
-		var win = null, slotsHost = null, footHint = null, footLast = null, lockBtn = null;
+		var win = null, slotsHost = null, footHint = null, footLast = null, lockBtn = null, tip = null;
 
 		function loadState() {
 			try {
@@ -777,12 +779,43 @@
 			'  overflow: hidden; white-space: nowrap; text-overflow: ellipsis;',
 			'  background: #1d3448; color: #dcecf8; border: 1px solid #4f86ad; border-radius: 4px;',
 			'  padding: 3px 8px; font: 11px system-ui, sans-serif; }',
+			'#omniq-tip { position: fixed; z-index: 2147483002; display: none; pointer-events: none;',
+			'  max-width: 300px; background: #101c26; color: #c8dce8; border: 1px solid #3a5568;',
+			'  border-radius: 4px; padding: 4px 8px; font: 11px/1.4 system-ui, sans-serif;',
+			'  box-shadow: 0 2px 10px rgba(0,0,0,0.5); }',
 			'html.omniq-selectoff, html.omniq-selectoff * { user-select: none !important; -webkit-user-select: none !important; }'
 		].join('\n');
 
-		/* ---------- rendering ---------- */
+		/* ---------- rendering ----------
+		 * Slot tooltips are OUR OWN div (#omniq-tip), never native title=
+		 * attributes: renderSlots() rebuilds every row, and a native tooltip
+		 * whose anchor element is destroyed mid-show sticks on screen until
+		 * page refresh (Firefox). A div we own is hidden on every render and
+		 * on mouseleave, so it can never stick.
+		 */
+		var tipSuppressUntil = 0; // after a drop, keep the tooltip away until the probe render settles
+		function showTip(text, rect) {
+			if (!tip || !text || !rect) { return; }
+			// never during a ghost drag, and not in the 700 ms after a drop —
+			// the item is added, the tooltip stays away
+			if (drag || Date.now() < tipSuppressUntil) { return; }
+			tip.textContent = text;
+			tip.style.display = 'block';
+			var tw = tip.offsetWidth, th = tip.offsetHeight;
+			var vw = window.innerWidth || 1200, vh = window.innerHeight || 800;
+			var x = Math.max(4, Math.min(vw - tw - 4, rect.left));
+			var y = rect.top - th - 6;
+			if (y < 4) { y = Math.min(vh - th - 4, rect.bottom + 6); }
+			tip.style.left = x + 'px';
+			tip.style.top = y + 'px';
+		}
+		function hideTip() {
+			if (tip) { tip.style.display = 'none'; }
+		}
+
 		function renderSlots() {
 			if (!slotsHost) { return; }
+			hideTip(); // rows are about to be rebuilt — drop any visible tooltip
 			slotsHost.textContent = '';
 			for (var i = 0; i < SLOT_COUNT; i++) {
 				var row = document.createElement('div');
@@ -795,14 +828,20 @@
 				var name = document.createElement('span');
 				name.className = 'omniq-name';
 				name.textContent = slots[i] ? slots[i].name : '—';
-				if (slots[i]) { name.title = slotTooltip(slots[i]); }
 				row.appendChild(name);
 				if (slots[i]) {
+					var it = slots[i];
 					var x = document.createElement('button');
 					x.type = 'button';
 					x.className = 'omniq-x';
 					x.textContent = '×';
-					x.title = 'Remove from queue';
+					(function (item, rowEl, xEl) {
+						rowEl.addEventListener('mousemove', function (ev) {
+							if (xEl.contains(ev.target) || ev.target === xEl) { showTip('Remove from queue', xEl.getBoundingClientRect()); }
+							else { showTip(slotTooltip(item), rowEl.getBoundingClientRect()); }
+						});
+						rowEl.addEventListener('mouseleave', hideTip);
+					})(it, row, x);
 					(function (idx) {
 						x.addEventListener('click', function (ev) { ev.stopPropagation(); removeAt(idx); });
 					})(i);
@@ -901,6 +940,12 @@
 			win.appendChild(ft);
 			(document.body || head).appendChild(win);
 
+			if (!tip) {
+				tip = document.createElement('div');
+				tip.id = 'omniq-tip';
+				(document.body || head).appendChild(tip);
+			}
+
 			hd.addEventListener('pointerdown', onHeadDown);
 			clearBtn.addEventListener('click', function (ev) { ev.stopPropagation(); clearAll(); });
 			lockBtn.addEventListener('click', function (ev) { ev.stopPropagation(); toggleLock(); });
@@ -948,6 +993,11 @@
 			slots.push(item);
 			renderSlots();
 			saveState();
+			// the item is added: no tooltip may linger from the drop (the probe's
+			// re-render ~400 ms later would otherwise pop one up under a stationary
+			// cursor). Suppressed briefly; normal hovering works again after.
+			hideTip();
+			tipSuppressUntil = Date.now() + 700;
 			flashFoot('queued: ' + item.name, 1800);
 			enrichItem(item, el); // async: fill in the server-call detail when discoverable
 		}
@@ -960,7 +1010,9 @@
 		 * 2. ATTRIBUTE fallback (both worlds): an inline onclick="...api.x('..
 		 *    '..." attribute is plain DOM data, readable even from the isolated
 		 *    content-script world.
-		 * Neither works -> keep the button label; the tooltip says why.
+		 * Neither works -> the slot keeps its descriptive location label. The
+		 * reason is kept internally (item.noCall) but NEVER displayed — no
+		 * warning strings on labels or tooltips.
 		 */
 		var VERBS = { get: 'GET', post: 'POST', put: 'PUT', del: 'DELETE' };
 
@@ -1058,14 +1110,16 @@
 			});
 		}
 
+		/* The tooltip shows ONLY what is known and useful: the button, its
+		 * location, and the captured server call when there is one. Internal
+		 * "why no call was found" reasons (noCall) are never part of any
+		 * label or tooltip — the user asked for no warnings on display. */
 		function slotTooltip(it) {
 			var t = 'button: ' + (it.label || it.name);
 			if (it.context) { t += ' · at: ' + it.context; }
 			if (it.call) {
 				t += ' · ' + it.call.method + ' ' + wirePath(it.call.path) +
 					(it.call.body ? ' · body ' + it.call.body : '') + ' · via ' + it.call.via;
-			} else if (it.noCall) {
-				t += ' · ' + it.noCall;
 			}
 			return t;
 		}
@@ -1186,12 +1240,18 @@
 			drag = null;
 			endDragVisuals();
 			justDragged = Date.now();
-			if (dropped) { addItem(d.el, d.fp, d.name); }
+			if (dropped) {
+				addItem(d.el, d.fp, d.name);
+				// the drop probe runs ~400 ms; restore the title after it settles
+				setTimeout(function () { restoreDragTitle(d); }, 700);
+			} else {
+				restoreDragTitle(d);
+			}
 		}
 
 		function onCancel() {
 			if (press) { clearTimeout(press.timer); press = null; }
-			if (drag) { drag = null; endDragVisuals(); }
+			if (drag) { var d = drag; drag = null; endDragVisuals(); restoreDragTitle(d); }
 		}
 
 		function startDrag(el, x, y) {
@@ -1204,9 +1264,23 @@
 			ghost.style.top = (y + 12) + 'px';
 			(document.body || document.documentElement).appendChild(ghost);
 			press = null;
-			drag = { el: el, fp: fp, name: name, ghost: ghost };
+			// blank the source button's NATIVE title tooltip for the duration of
+			// drag+probe: the probe's click can re-render (and destroy) the
+			// button, and a native tooltip whose anchor disappears sticks on
+			// screen until page refresh. Restored once the probe settles.
+			var prevTitle = null, hadTitle = false;
+			try {
+				prevTitle = el.getAttribute('title');
+				if (prevTitle !== null) { hadTitle = true; el.removeAttribute('title'); }
+			} catch (e) {}
+			drag = { el: el, fp: fp, name: name, ghost: ghost, prevTitle: prevTitle, hadTitle: hadTitle };
 			if (win) { win.classList.add('omniq-droptarget'); }
 			document.documentElement.classList.add('omniq-selectoff');
+		}
+
+		function restoreDragTitle(d) {
+			if (!d || !d.hadTitle) { return; }
+			try { d.el.setAttribute('title', d.prevTitle); } catch (e) {}
 		}
 
 		function isOverWindow(x, y) {

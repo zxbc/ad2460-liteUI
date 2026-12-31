@@ -22,6 +22,7 @@ const PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>omniq fixt
 <button id="btn-upg" class="fakebtn">UPG FACILITY</button>
 <button id="btn-attr" class="fakebtn" onclick="api.post('/attr-fallback')">ATTR CALL</button>
 <button id="btn-navonly" class="fakebtn">NAV ONLY</button>
+<button id="btn-titled" class="fakebtn" title="Fixture tooltip">TITLED</button>
 <div id="homeworld_content" style="margin:10px;padding:8px;border:1px dashed #345">
   <div class="settings_header">Facilities</div>
   <div class="speed_up_dialog">
@@ -53,6 +54,7 @@ const PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>omniq fixt
   // nothing and the attribute fallback must still name the call
   document.getElementById('btn-attr').onclick = function () { window.__dialogOpened = (window.__dialogOpened || 0) + 1; };
   document.getElementById('btn-navonly').onclick = function () { window.__fire('NAV ONLY'); };
+  document.getElementById('btn-titled').onclick = function () { window.__fire('TITLED'); };
   document.getElementById('btn-ctx').onclick = function () { window.__fire('CTX'); };
   document.getElementById('btn-ctx-empty').onclick = function () { window.__fire('CTX EMPTY'); };
 </script>
@@ -161,20 +163,34 @@ async function slotRows(p) {
 			nextTickIn: await p.evaluate(() => window.__omniq.state().nextTickIn)
 		};
 
-		// 8b) server-call detail: probe capture / attribute fallback / no-call
+		// 8b) server-call detail: probe capture / attribute fallback / no-call.
+		//     Tooltips are the custom #omniq-tip div (hover a row to read it);
+		//     native title= on slot rows is forbidden (it can stick on screen).
+		const BAD_WARN = /no page-world access|no server call captured|probe skipped|unavailable here|dialog-gated/i;
 		async function dragAndWait(sel, ms) {
 			const ww = await p.locator('#omniq-win').boundingBox();
 			await longPressDrag(p, sel, ww.x + ww.width / 2, ww.y + ww.height / 2);
 			await p.waitForTimeout(ms || 800); // probe window is 400 ms + render
 		}
+		async function hoverTip(filledIdx) {
+			await p.locator('#omniq-slots .omniq-slot.filled').nth(filledIdx).hover();
+			const txt = await p.evaluate(() => {
+				const t = document.getElementById('omniq-tip');
+				return t && t.style.display !== 'none' ? t.textContent : null;
+			});
+			await p.locator('#omniq-head').hover(); // move away -> tooltip must hide
+			await p.waitForTimeout(40);
+			return txt;
+		}
 		await dragAndWait('#btn-upg');       // property handler calls api.post -> probe capture
 		await dragAndWait('#btn-attr');      // attribute has api.post, property overrides it -> attr fallback
-		await dragAndWait('#btn-navonly');   // no api call at all -> label stays
+		await dragAndWait('#btn-navonly');   // no api call at all -> label stays, NO warning shown
+		const filledNames8b = await p.evaluate(() => Array.from(document.querySelectorAll('#omniq-slots .omniq-slot.filled .omniq-name')).map(n => n.textContent));
+		const tips8b = [];
+		for (let i = 0; i < filledNames8b.length; i++) { tips8b.push(await hoverTip(i)); }
 		out.callDetail = {
-			rows: await p.evaluate(() => Array.from(document.querySelectorAll('#omniq-slots .omniq-slot.filled')).map(r => ({
-				name: r.querySelector('.omniq-name').textContent,
-				title: r.querySelector('.omniq-name').title
-			}))),
+			rows: filledNames8b.map((n, i) => ({ name: n, tip: tips8b[i] })),
+			nativeTitlesInSlots: await p.evaluate(() => Array.from(document.querySelectorAll('#omniq-slots [title]')).map(e => e.getAttribute('title'))),
 			apiCallsDuringProbes: await p.evaluate(() => window.__apiCalls.slice()),
 			dialogOpened: await p.evaluate(() => window.__dialogOpened || 0)
 		};
@@ -186,10 +202,62 @@ async function slotRows(p) {
 		//     section container, with NO server call -> "section › panel › button"
 		await dragAndWait('#btn-ctx');
 		await dragAndWait('#btn-ctx-empty');
-		out.locationLabels = await p.evaluate(() => Array.from(document.querySelectorAll('#omniq-slots .omniq-slot.filled')).slice(-2).map(r => ({
-			name: r.querySelector('.omniq-name').textContent,
-			title: r.querySelector('.omniq-name').title
-		})));
+		const filledCount8c = await p.evaluate(() => document.querySelectorAll('#omniq-slots .omniq-slot.filled').length);
+		const locNames = await p.evaluate(() => Array.from(document.querySelectorAll('#omniq-slots .omniq-slot.filled .omniq-name')).map(n => n.textContent).slice(-2));
+		const locTips = [];
+		for (let i = filledCount8c - 2; i < filledCount8c; i++) { locTips.push(await hoverTip(i)); }
+		out.locationLabels = locNames.map((n, i) => ({ name: n, tip: locTips[i] }));
+
+		// 8c-bis) WARNING-FREE: no "why no call" string anywhere visible —
+		//     slot DOM, native titles, footer, or any hover tooltip
+		const allTips = tips8b.concat(locTips);
+		out.warningFree = await p.evaluate((badSrc) => {
+			const bad = new RegExp(badSrc, 'i');
+			const hits = [];
+			const win = document.getElementById('omniq-win');
+			if (win) {
+				const walk = document.createTreeWalker(win, NodeFilter.SHOW_TEXT);
+				let n;
+				while ((n = walk.nextNode())) { if (bad.test(n.textContent)) { hits.push('dom:' + n.textContent.trim().slice(0, 60)); } }
+				win.querySelectorAll('[title]').forEach(e => { if (bad.test(e.getAttribute('title'))) { hits.push('title:' + e.getAttribute('title')); } });
+			}
+			return { domHits: hits };
+		}, BAD_WARN.source);
+		out.warningFree.tipHits = allTips.filter(t => t && BAD_WARN.test(t));
+		out.warningFree.clean = out.warningFree.domHits.length === 0 && out.warningFree.tipHits.length === 0;
+
+		// 8d) tooltip behaviour (the stuck-tooltip regression): the custom tip
+		//     shows on hover, hides on leave, and is force-hidden by every
+		//     renderSlots() — a native title= whose anchor was destroyed by the
+		//     probe's re-render used to stick on screen until refresh. Also:
+		//     the source button's native title is blanked during drag+probe and
+		//     restored once the probe settles.
+		await p.click('#omniq-clear');
+		await p.waitForTimeout(60);
+		const wTip = await p.locator('#omniq-win').boundingBox();
+		await longPressDrag(p, '#btn-titled', wTip.x + wTip.width / 2, wTip.y + wTip.height / 2);
+		await p.locator('#omniq-slots .omniq-slot.filled').first().hover(); // probe still pending (~400 ms)
+		// hovering right after the drop must show NOTHING — the tooltip is gone
+		// once the item is added (and stays gone through the probe's re-render)
+		out.tipAfterDrop = await p.evaluate(() => {
+			const t = document.getElementById('omniq-tip');
+			return t && t.style.display !== 'none' ? t.textContent : null;
+		});
+		out.titleBlankedDuringProbe = await p.evaluate(() => !document.getElementById('btn-titled').hasAttribute('title'));
+		await p.waitForTimeout(900); // probe settles -> renderSlots -> tip must be hidden
+		out.tipAfterRender = await p.evaluate(() => {
+			const t = document.getElementById('omniq-tip');
+			return t ? t.style.display : null;
+		});
+		await p.locator('#omniq-head').hover(); // move away first (re-entry generates real mouse movement)
+		await p.waitForTimeout(40);
+		await p.locator('#omniq-slots .omniq-slot.filled').first().hover(); // after the 700 ms suppression window
+		const tipShownAgain = await p.evaluate(() => document.getElementById('omniq-tip').style.display);
+		await p.locator('#omniq-head').hover();
+		await p.waitForTimeout(40);
+		const tipHiddenAfterLeave = await p.evaluate(() => document.getElementById('omniq-tip').style.display);
+		out.tipBehavior = { shownAgain: tipShownAgain, hiddenAfterLeave: tipHiddenAfterLeave };
+		out.titleRestored = await p.evaluate(() => document.getElementById('btn-titled').getAttribute('title'));
 
 		// 9) clear all
 		await p.click('#omniq-clear');

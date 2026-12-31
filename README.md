@@ -68,7 +68,15 @@ A floating 10-slot action queue, for putting recurring UI actions on a timer:
     button", e.g. `homeworld › speed up › COLLECT` — from generic heuristics
     (identifying containers by tag/id/class, nearest heading), so it works even
     when no call can be captured.
-  The tooltip always shows button + location + call (or why there is none).
+  The hover tooltip is a **custom div** (`#omniq-tip`) — never a native
+  `title=` attribute, whose anchor can be destroyed by the probe's re-render
+  and then stick on screen until page refresh. It shows button + location +
+  the captured call when there is one; internal reasons for a missing call are
+  never displayed (no warning strings on labels or tooltips). The tooltip is
+  hidden the moment an item is added (and for 700 ms after, covering the probe
+  render), on mouseleave, and on every slot re-render — it cannot stick.
+  The source button's own native `title` is blanked for the drag+probe and
+  restored afterwards.
   Caveats: the drop probe runs the handler's synchronous pre-call steps (a
   confirm dialog may open; the intercepted call itself never executes), and in
   the isolated content-script world (Firefox + Violentmonkey under the site's
