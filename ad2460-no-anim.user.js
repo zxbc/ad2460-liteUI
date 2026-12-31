@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         AD2460 — Disable UI animations
 // @namespace    https://www.ad2460.com/
-// @version      2.8.0
-// @description  Kills every AD2460 UI animation (panels/slides/fades appear instantly) + adds the OMNI-QUEUE: a floating window with 10 slots — drag any interface button into it and the queued actions are replayed once per minute, with a live countdown, descriptive slot labels, and automatic removal of items whose tick activation succeeded (detected via resource timing + the game's own error boxes).
+// @version      2.9.0
+// @description  Kills every AD2460 UI animation (panels/slides/fades appear instantly) + adds the OMNI-QUEUE: a floating window with 10 slots — drag any interface button into it and the queued actions are replayed on your chosen interval (slider 0–10 min; 0 pauses), with a live countdown, descriptive slot labels, and automatic removal of items whose tick activation succeeded.
 // @author       a3dess
 // @match        https://www.ad2460.com/*
 // @match        https://ad2460.com/*
@@ -55,7 +55,7 @@
 (function () {
 	'use strict';
 
-	var VERSION = '2.8.0';
+	var VERSION = '2.9.0';
 
 	/* ---------- 0. target window + load diagnostics ---------- */
 
@@ -492,7 +492,10 @@
  * A small draggable window with 10 slots. Hold any interface button in the
  * game for ~½s and drag it onto the window: the button is registered (FIFO —
  * it always lands in the next free slot, no matter where you drop it) and
- * replayed by the queue. Every 60s the queue walks slots 1→10 and clicks each
+ * replayed by the queue. On every tick — interval user-set with the slider at
+ * the window bottom (0–10 min; 0 pauses the automatic tick; the window border
+ * is green while ticking, yellow while paused) — the queue walks slots 1→10
+ * and clicks each
  * registered element, which executes whatever the button does — a navigation
  * switch or its server call (the game's buttons carry .onclick / onclick=
  * handlers that funnel into api.get/post/put/del). Attempts are made without
@@ -550,7 +553,9 @@
  *    confirmation dialog will just open the dialog (attempted, not completed);
  *  - the drop probe runs the handler's synchronous pre-call steps (a confirm
  *    dialog may open); the intercepted call itself never reaches the network;
- *  - the 60s tick is fixed; manual tick via __omniq.tick() in the console;
+ *  - the automatic tick interval is user-set (slider, 0–10 min, step 1; 0
+ *    pauses it — green border = ticking, yellow = paused); a manual
+ *    __omniq.tick() runs once even while paused;
  *  - detection: a background poll call landing inside a 120 ms attribution
  *    window can flip an otherwise-unknown item to "succeeded" (low
  *    probability); a failure silenced by quiet:true is only visible on
@@ -565,7 +570,6 @@
 		window.__omniqLoaded = true;
 
 		var SLOT_COUNT = 10;
-		var TICK_MS = 60000;
 		var STAGGER_MS = 120;
 		var LONG_PRESS_MS = 450;
 		var MOVE_CANCEL_PX = 10;
@@ -597,13 +601,15 @@
 		var lastCounts = { ok: 0, miss: 0, err: 0 };
 		var lastOutcomes = null; // {removed, failed, unknown} after the last classified tick
 		var ticking = false;
-		var nextTickAt = 0;      // ts of the next tick fire; the footer counts down to it
+		var tickMin = 1;         // tick interval in minutes (v2.9.0): 0 = paused, 1..10
+		var nextTickAt = 0;      // ts of the next tick fire; 0 = paused; the footer counts down to it
 		var tickTimer = null;
 		var tickRun = null;      // marks/results/items of the tick in flight (detection)
 		var feedbackLog = [];   // {t, ok} — .new_feedback_container additions (capped ring)
 		var hasTiming = false;  // Resource Timing available -> outcome detection on
 
 		var win = null, slotsHost = null, footHint = null, footLast = null, lockBtn = null, minBtn = null, tip = null;
+		var tickSlider = null, tickVal = null;
 
 		function loadState() {
 			try {
@@ -615,6 +621,7 @@
 				}
 				if (s && typeof s.locked === 'boolean') { locked = s.locked; }
 				if (s && typeof s.minimized === 'boolean') { minimized = s.minimized; }
+				if (s && typeof s.tickMin === 'number' && s.tickMin >= 0 && s.tickMin <= 10) { tickMin = Math.round(s.tickMin); }
 				if (s && s.pos && typeof s.pos.x === 'number' && typeof s.pos.y === 'number') { pos = { x: s.pos.x, y: s.pos.y }; }
 			} catch (e) { /* corrupted store -> fresh start */ }
 		}
@@ -624,6 +631,7 @@
 					slots: slots.map(function (it) { return { name: it.name, label: it.label || null, context: it.context || null, fp: it.fp, call: it.call || null, noCall: it.noCall || null }; }),
 					locked: locked,
 					minimized: minimized,
+					tickMin: tickMin,
 					pos: pos
 				}));
 			} catch (e) { /* storage blocked/full */ }
@@ -837,10 +845,15 @@
 			'  color: #c8d4dc; font: 12px/1.45 system-ui, "Segoe UI", sans-serif;',
 			'  box-shadow: 0 4px 18px rgba(0,0,0,0.45); }',
 			'#omniq-win.omniq-dragging-win { opacity: 0.92; }',
+			/* tick-state border (v2.9.0): green = automatic tick armed,
+			   yellow = paused (slider at 0). Placed before the droptarget/
+			   over/full rules so transient drag states still win. */
+			'#omniq-win.omniq-ticking { border-color: #4d8659; }',
+			'#omniq-win.omniq-paused { border-color: #a3863e; }',
 			'#omniq-head { display: flex; align-items: center; gap: 6px; padding: 5px 8px;',
 			'  cursor: grab; border-bottom: 1px solid #22303c; user-select: none; -webkit-user-select: none; }',
 			'#omniq-win.omniq-locked #omniq-head { cursor: default; }',
-			'#omniq-win.omniq-min #omniq-slots, #omniq-win.omniq-min #omniq-foot { display: none; }',
+			'#omniq-win.omniq-min #omniq-slots, #omniq-win.omniq-min #omniq-foot, #omniq-win.omniq-min #omniq-tickrow { display: none; }',
 			'#omniq-title { flex: 1; font-weight: 600; font-size: 11px; letter-spacing: 0.08em; color: #8fb8d0; }',
 			'#omniq-head button { background: #16222c; color: #9fb4c2; border: 1px solid #2c3e50; border-radius: 3px;',
 			'  font-size: 10px; padding: 2px 6px; cursor: pointer; font-family: inherit; }',
@@ -860,6 +873,14 @@
 			'.omniq-slot.omniq-err { border-color: #7a3f3f; background: rgba(140,50,50,0.15); }',
 			'#omniq-foot { display: flex; justify-content: space-between; gap: 6px; padding: 4px 8px;',
 			'  border-top: 1px solid #22303c; color: #5a7386; font-size: 10px; }',
+			/* tick-interval slider row (v2.9.0), at the very bottom */
+			'#omniq-tickrow { display: flex; align-items: center; gap: 6px; padding: 4px 8px;',
+			'  border-top: 1px solid #22303c; color: #5a7386; font-size: 10px; color-scheme: dark; }',
+			'#omniq-tickrow #omniq-tickslider { flex: 1; min-width: 0; height: 14px; cursor: pointer;',
+			'  accent-color: #4f86ad; }',
+			'#omniq-win.omniq-ticking #omniq-tickslider { accent-color: #4d8659; }',
+			'#omniq-win.omniq-paused #omniq-tickslider { accent-color: #a3863e; }',
+			'#omniq-tickrow #omniq-tickval { flex: none; width: 34px; text-align: right; color: #8fb8d0; }',
 			'#omniq-win.omniq-droptarget { border-color: #4f86ad; }',
 			'#omniq-win.omniq-over { border-color: #6fae6f; box-shadow: 0 0 0 2px rgba(111,174,111,0.4), 0 4px 18px rgba(0,0,0,0.45); }',
 			'#omniq-win.omniq-full { border-color: #ae6f6f; }',
@@ -937,15 +958,69 @@
 
 		function updateFoot() {
 			if (!footHint) { return; }
-			footHint.textContent = 'hold a button ≈½s → drag here · ticks every 60s';
+			footHint.textContent = 'hold a button ≈½s → drag here · ' + (tickMin > 0 ? 'ticks every ' + tickMin + 'm' : 'tick paused');
 		}
+
+		/* ---------- tick interval (v2.9.0) ----------
+		 * User-set with the slider at the window bottom: 0–10 minutes, step
+		 * 1. 0 pauses the automatic tick entirely (no timer, footer shows
+		 * "paused", window border yellow); >0 re-arms it (border green) and
+		 * the countdown adapts to the new interval immediately. The interval
+		 * persists in localStorage. A manual __omniq.tick() runs once even
+		 * while paused, without resuming the automatic tick. */
+		function tickIntervalMs() { return tickMin > 0 ? tickMin * 60000 : 0; }
+
+		function updateTickVal() {
+			if (tickVal) { tickVal.textContent = tickMin > 0 ? tickMin + 'm' : 'off'; }
+		}
+
+		function updateTickState() {
+			if (!win) { return; }
+			var paused = tickMin <= 0;
+			win.classList.toggle('omniq-paused', paused);
+			win.classList.toggle('omniq-ticking', !paused);
+		}
+
+		function rescheduleTick() {
+			var interval = tickIntervalMs();
+			if (tickTimer) { clearTimeout(tickTimer); tickTimer = null; }
+			if (interval > 0) {
+				nextTickAt = Date.now() + interval;
+				tickTimer = setTimeout(function () { tickAll(false); }, interval);
+			} else {
+				nextTickAt = 0; // paused
+			}
+			updateTickState();
+			tickClock();
+		}
+
+		function onTickSlider() {
+			var v = parseInt(tickSlider.value, 10);
+			tickMin = (v >= 0 && v <= 10) ? v : 1;
+			updateTickVal();
+			rescheduleTick();
+			updateFoot();
+			saveState();
+		}
+
 		function tickClock() {
 			if (!footLast) { return; }
-			var rem = nextTickAt ? Math.max(0, Math.ceil((nextTickAt - Date.now()) / 1000)) : Math.round(TICK_MS / 1000);
-			footLast.textContent = 'tick in ' + rem + 's';
-			footLast.title = lastTickAt
+			var title = lastTickAt
 				? ('last tick ' + new Date(lastTickAt).toTimeString().slice(0, 8) + ' · ' + lastCounts.ok + '✓ ' + lastCounts.miss + '✗ ' + lastCounts.err + '!')
 				: 'no tick yet';
+			if (!nextTickAt) {
+				footLast.textContent = 'paused';
+				footLast.title = title + ' · tick paused — set the interval above 0 to resume';
+				return;
+			}
+			var rem = Math.max(0, Math.ceil((nextTickAt - Date.now()) / 1000));
+			if (rem >= 100) {
+				var m = Math.floor(rem / 60), s = rem % 60;
+				footLast.textContent = 'tick in ' + (s ? m + 'm ' + s + 's' : m + 'm');
+			} else {
+				footLast.textContent = 'tick in ' + rem + 's';
+			}
+			footLast.title = title;
 		}
 
 		function flashFoot(msg, ms) {
@@ -1030,9 +1105,32 @@
 			ft.appendChild(footHint);
 			ft.appendChild(footLast);
 
+			// tick-interval slider row (v2.9.0) — at the very bottom
+			var tickRow = document.createElement('div');
+			tickRow.id = 'omniq-tickrow';
+			var tickLabel = document.createElement('span');
+			tickLabel.id = 'omniq-ticklabel';
+			tickLabel.textContent = 'tick every';
+			tickSlider = document.createElement('input');
+			tickSlider.type = 'range';
+			tickSlider.id = 'omniq-tickslider';
+			tickSlider.min = '0';
+			tickSlider.max = '10';
+			tickSlider.step = '1';
+			tickSlider.value = String(tickMin);
+			tickSlider.title = 'Tick interval — 0 pauses the queue';
+			tickVal = document.createElement('span');
+			tickVal.id = 'omniq-tickval';
+			tickRow.appendChild(tickLabel);
+			tickRow.appendChild(tickSlider);
+			tickRow.appendChild(tickVal);
+			tickSlider.addEventListener('input', onTickSlider);
+			updateTickVal();
+
 			win.appendChild(hd);
 			win.appendChild(slotsHost);
 			win.appendChild(ft);
+			win.appendChild(tickRow);
 			(document.body || head).appendChild(win);
 
 			if (!tip) {
@@ -1600,10 +1698,12 @@
 			if (ticking) { return; }
 			ticking = true;
 			// reschedule from this tick's start: the countdown always reflects the
-			// next fire, and a manual tick resets the 60 s window too
-			nextTickAt = Date.now() + TICK_MS;
-			if (tickTimer) { clearTimeout(tickTimer); }
-			tickTimer = setTimeout(function () { tickAll(false); }, TICK_MS);
+			// next fire, and a manual tick resets the interval window too. While
+			// paused (interval 0) a manual tick runs once and stays paused.
+			var interval = tickIntervalMs();
+			nextTickAt = interval > 0 ? Date.now() + interval : 0;
+			if (tickTimer) { clearTimeout(tickTimer); tickTimer = null; }
+			if (interval > 0) { tickTimer = setTimeout(function () { tickAll(false); }, interval); }
 			lastCounts = { ok: 0, miss: 0, err: 0 };
 			// fresh Resource-Timing slate: only THIS tick's requests are visible
 			// to the classifier (and the 250-entry buffer cannot fill up over a
@@ -1624,7 +1724,8 @@
 					minimized: minimized,
 					lastTick: lastTickAt || null,
 					nextTickIn: nextTickAt ? Math.max(0, Math.ceil((nextTickAt - Date.now()) / 1000)) : null,
-					tickMs: TICK_MS,
+					tickMs: tickIntervalMs(),
+					tickMin: tickMin,
 					lastCounts: lastCounts,
 					lastOutcomes: lastOutcomes,
 					detection: hasTiming
@@ -1669,8 +1770,7 @@
 			updateLockBtn();
 			updateMinBtn();
 			updateFoot();
-			nextTickAt = Date.now() + TICK_MS;
-			tickTimer = setTimeout(function () { tickAll(false); }, TICK_MS);
+			rescheduleTick(); // arm the timer (or stay paused) from the loaded interval
 			setInterval(tickClock, 1000);
 			tickClock();
 		}

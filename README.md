@@ -92,11 +92,16 @@ A floating 10-slot action queue, for putting recurring UI actions on a timer:
   the isolated content-script world (Firefox + Violentmonkey under the site's
   CSP) the probe can't reach the game's `api` — labels fall back to the
   location description there.
-- **Tick:** every 60 s the queue walks slots 1→10 and clicks each registered
+- **Tick:** the queue walks slots 1→10 on every tick and clicks each registered
   element — which executes whatever that button does, a navigation switch or
   its server call (the game's handlers funnel into `api.get/post/put/del`).
-  The footer shows a live **"tick in Ns"** countdown that resets on every tick;
-  manual tick from the console: `__omniq.tick()`.
+  **Tick interval (v2.9.0):** the slider at the window bottom sets it from 0 to
+  10 minutes in 1-minute steps; `0` pauses the automatic tick altogether (the
+  footer shows "paused"). The window border is a muted **green while the tick
+  is armed, yellow while paused**; the live countdown ("tick in Ns", or
+  "tick in Xm Ys" above 99 s) adapts to the interval immediately and resets on
+  every tick. Manual tick from the console: `__omniq.tick()` — runs once even
+  while paused, without resuming the automatic tick.
 - **Outcome detection (v2.8.0):** after each tick the queue works out what
   every clicked button achieved, from signals readable in either injection
   world — **Resource Timing** entries for the tick's `/api/` requests
@@ -125,9 +130,10 @@ A floating 10-slot action queue, for putting recurring UI actions on a timer:
   counts.
 - **Window:** drag it anywhere by the header; the `unlocked/locked` button
   freezes the position (defaults to unlocked); the `–` button minimizes the
-  window to just its top (header) row — the 60 s tick keeps running while it
-  is collapsed, and `▢` restores it. Slots, position, lock and minimized state
-  persist across reloads (localStorage).
+  window to just its top (header) row — slots, footer and the tick slider hide,
+  the tick keeps running while it is collapsed, and `▢` restores it. Slots,
+  position, lock, minimized state and the tick interval persist across reloads
+  (localStorage).
 
 Element identity survives the game's re-renders via a fingerprint (tag + id +
 first class + text), re-resolved on every tick. Works from either injection

@@ -223,6 +223,7 @@ async function slotRows(p) {
 			headVisible: await p.locator('#omniq-head').isVisible(),
 			slotsVisible: await p.locator('#omniq-slots').isVisible(),
 			footVisible: await p.locator('#omniq-foot').isVisible(),
+			tickRowHidden: !(await p.locator('#omniq-tickrow').isVisible()),
 			fullHeight: hFull,
 			minHeight: hMin,
 			collapsed: hMin < hFull,
@@ -232,7 +233,48 @@ async function slotRows(p) {
 		await p.waitForTimeout(60);
 		out.minimized.restoredSlotsVisible = await p.locator('#omniq-slots').isVisible();
 		out.minimized.restoredFootVisible = await p.locator('#omniq-foot').isVisible();
+		out.minimized.restoredTickRowVisible = await p.locator('#omniq-tickrow').isVisible();
 		out.minimized.restoredHeight = (await p.locator('#omniq-win').boundingBox()).height;
+
+		// 7c) tick-interval slider (v2.9.0): 0–10 min, step 1; 0 pauses the
+		//     automatic tick (yellow border, footer "paused", no countdown);
+		//     >0 re-arms it (green border) and the countdown adapts at once.
+		async function setSlider(v) {
+			await p.evaluate((val) => {
+				const s = document.getElementById('omniq-tickslider');
+				s.value = String(val);
+				s.dispatchEvent(new Event('input', { bubbles: true }));
+			}, v);
+			await p.waitForTimeout(60);
+		}
+		out.slider = await p.evaluate(() => {
+			const s = document.getElementById('omniq-tickslider');
+			const w = document.getElementById('omniq-win');
+			return {
+				exists: !!s, min: s.min, max: s.max, step: s.step, value: s.value,
+				ticking: w.classList.contains('omniq-ticking'), paused: w.classList.contains('omniq-paused'),
+				border: getComputedStyle(w).borderTopColor,
+				val: document.getElementById('omniq-tickval').textContent
+			};
+		});
+		await setSlider(0);
+		out.sliderPaused = await p.evaluate(() => ({
+			tickMin: window.__omniq.state().tickMin, nextTickIn: window.__omniq.state().nextTickIn,
+			paused: document.getElementById('omniq-win').classList.contains('omniq-paused'),
+			ticking: document.getElementById('omniq-win').classList.contains('omniq-ticking'),
+			border: getComputedStyle(document.getElementById('omniq-win')).borderTopColor,
+			foot: document.getElementById('omniq-last').textContent,
+			val: document.getElementById('omniq-tickval').textContent,
+			hint: document.getElementById('omniq-hint').textContent
+		}));
+		await setSlider(5);
+		out.sliderResumed = await p.evaluate(() => ({
+			tickMin: window.__omniq.state().tickMin, nextTickIn: window.__omniq.state().nextTickIn,
+			ticking: document.getElementById('omniq-win').classList.contains('omniq-ticking'),
+			border: getComputedStyle(document.getElementById('omniq-win')).borderTopColor,
+			foot: document.getElementById('omniq-last').textContent
+		}));
+		await setSlider(1); // back to the default so later steps see the 60 s behaviour
 
 		// 8) tick: replays slots 1→N in order via el.click(). v2.8.0: the
 		//    API-backed item (UPGRADE -> POST /facilities/upgrade) is
@@ -410,14 +452,22 @@ async function slotRows(p) {
 		await p.waitForTimeout(60);
 		out.afterClearAll = { filled: (await slotRows(p)).filter(r => r.filled).length, state: await p.evaluate(() => window.__omniq.state().slots) };
 
-		// 10) persistence: queue one item, reload, it must come back
+		// 10) persistence: queue one item, reload, it must come back.
+		//     v2.9.0: the slider interval persists too (set to 3 min here).
 		const w4 = await p.locator('#omniq-win').boundingBox();
 		await longPressDrag(p, '#btn-nav', w4.x + w4.width / 2, w4.y + w4.height / 2);
+		await setSlider(3);
 		out.beforeReload = (await slotRows(p)).filter(r => r.filled).map(r => r.name);
 		await p.reload();
 		await p.waitForSelector('#omniq-win', { timeout: 5000 });
 		await p.waitForTimeout(200);
-		out.afterReload = { rows: (await slotRows(p)).filter(r => r.filled).map(r => r.name), diagOmniq: await p.evaluate(() => (window.__noAnimDiag && window.__noAnimDiag().omniq) || null) };
+		out.afterReload = {
+			rows: (await slotRows(p)).filter(r => r.filled).map(r => r.name),
+			sliderValue: await p.evaluate(() => document.getElementById('omniq-tickslider').value),
+			tickMin: await p.evaluate(() => window.__omniq.state().tickMin),
+			ticking: await p.evaluate(() => document.getElementById('omniq-win').classList.contains('omniq-ticking')),
+			diagOmniq: await p.evaluate(() => (window.__noAnimDiag && window.__noAnimDiag().omniq) || null)
+		};
 
 		// 10b) minimized state persists across reload too
 		await p.click('#omniq-min');
@@ -427,6 +477,7 @@ async function slotRows(p) {
 		out.minimizedPersisted = {
 			slotsVisible: await p.locator('#omniq-slots').isVisible(),
 			headVisible: await p.locator('#omniq-head').isVisible(),
+			tickRowVisible: await p.locator('#omniq-tickrow').isVisible(),
 			btnLabel: await p.locator('#omniq-min').textContent(),
 			stateMinimized: await p.evaluate(() => window.__omniq.state().minimized),
 			queueSurvived: await p.evaluate(() => window.__omniq.state().slots)
