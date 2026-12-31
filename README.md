@@ -131,6 +131,22 @@ A floating 10-slot action queue, for putting recurring UI actions on a timer:
   marked (amber flash) and stays in the queue for you to remove; succeeded
   items remove themselves (above); the tick summary shows fired/missed/errored
   counts.
+- **Production auto re-pick (v2.9.2):** the game arms the production ORDER
+  button's handler only when a ship is clicked (`productionItemClick`), and the
+  selected-ship state resets to 0 on every page load — so after a refresh the
+  ORDER button is dead and a queued production item can never fire. The queue
+  now captures **which ship** was selected at drag time (the selected-ship
+  panel name, de-suffixed, plus its list icon); on every tick it re-clicks that
+  ship's list entry first — which synchronously re-arms ORDER — then clicks
+  ORDER. The re-pick makes no server calls (verified in the game source), so
+  outcome attribution is unaffected; `state().lastItems` carries the per-item
+  `repick` outcome (`ok` / `not-found` / `err`) and `repickShip` for
+  diagnostics. Pure shared-DOM code — works in the isolated world. Caveats:
+  game-specific and markup-sensitive (it keys off `#production_list_container`,
+  the selected-ship panel name and the `#prodcostbutton*` family); production
+  only for now — research/development/facility buttons have the same
+  select-to-arm pattern and can follow; items saved **before v2.9.2** carry no
+  capture — re-add them once after updating.
 - **Window:** drag it anywhere by the header; the `unlocked/locked` button
   freezes the position (defaults to unlocked); the `–` button minimizes the
   window to just its top (header) row — slots, footer and the tick slider hide,
@@ -155,9 +171,9 @@ not completed).
 ## Repo layout
 
 ```
-ad2460-no-anim.user.js   the userscript (v2.8.0) — install this
+ad2460-no-anim.user.js   the userscript (v2.9.2) — install this
 docs/animation-system.md how the game animates + the full fix history
-test/                    five headless-Chromium harnesses + probes
+test/                    six headless-Chromium harnesses + probes
   └── README.md          what each harness proves, how to run them
 ```
 

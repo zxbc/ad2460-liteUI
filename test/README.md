@@ -12,6 +12,7 @@ omni-queue harness. All output JSON on stdout.
 | `run-sweep-test.cjs` | The sweep path (the CSP/content-script scenario): animations created via the `Animation` constructor — which **bypasses** the userscript's `Element.prototype.animate` hook, so they genuinely run — are ended by `document.getAnimations()`+`finish()`; baseline poll and interaction burst both work; `animationsFinished` climbs | no |
 | `cascade-probe.cjs` | Empirical basis for the CSS-nuke choice: CSS `!important` overrides a running WAAPI animation; inline-style forcing does not | no |
 | `run-omniq-test.cjs` | OMNI-QUEUE: window renders 10 slots; normal quick clicks still fire handlers without registering; long-press drags of `<button>` / `[role=button]` / `cursor:pointer` divs register FIFO (drop aimed at slot 7 lands in slot 2); `×` removes and compacts; lock blocks header-drag, unlock allows it; tick replays slots 1→N in order via clicks; `clear all` empties; footer countdown decrements in real time and resets to 60 s on tick; queue + position persist across reload. **Labels:** drop-probe captures the button's server call (`POST /api/facilities/upgrade` + body) with the api client provably restored and zero probe calls reaching the network; inline-`onclick` attribute fallback; location-descriptive labels (`homeworld › speed up › COLLECT`) for call-less buttons. **Tooltips:** custom `#omniq-tip` div only (zero native `title` attrs on slot rows); hidden right after a drop, through the probe's re-render, and on mouseleave — cannot stick; no "why no call" warning strings anywhere visible; source button's native title blanked during drag+probe and restored after. **Item labels:** terse action buttons get the item named by the nearby panel (`Development Station Level 2 › UPGRADE` / `› N/A` / `› RESEARCH`); no ghost pill exists mid-drag or after drop (`ghostCheck`), window highlight is the feedback. **Minimize:** `–` collapses the window to just the header row (slots/footer hidden), `▢` restores; the state persists across reload. **Outcome detection (v2.8.0):** the fake api does real `/api/*` fetches (200, or 400 for `fail` paths) + a fake `.new_feedback_container` error box; a tick classifies every clicked item ~1.3 s later via tiled per-click Resource-Timing windows + the error-box observer — success (2xx) → auto-removed (`tickOutcomes` {removed:1,failed:0,unknown:1}: the API-backed item goes, the navigation item stays), client-side error box / HTTP 400 → kept red, no call + no error → kept amber; the 8f block proves all four paths incl. an error box leaking into a neighbouring step's window being ignored when that step has its own 2xx call. **Tick-interval slider (v2.9.0):** bottom row `tick every [0..10]m`; 0 pauses (yellow border `rgb(163,134,62)`, footer "paused", value "off", no countdown), >0 re-arms (green border `rgb(77,134,89)`, countdown adapts — 5 → "tick in 5m"); the interval + tickrow-hidden-when-minimized persist across reload  **Reload resolution (v2.9.1):** fingerprint gains the nearest ancestor id (panel context); the phase-2 fixture has two identical id-less buttons with a decoy panel FIRST in DOM — after reload the tick must fire the RIGHT one (aidTickOrder), and with `aid` stripped the old first-match search fires the decoy (noAidTickOrder); a reloaded item activates on the next tick (step-10 tickOrder) and 8f records per-item results via state().lastItems | no |
+| `run-prodrepick-test.cjs` | v2.9.2 production auto re-pick: the fixture mirrors the game's production lifecycle (list rendered on load; the ORDER handler is armed ONLY by a ship click via `activateProductionOrderButton`; the selection resets to 0 every load → the button is dead after refresh). Select ship → drag ORDER → captured `repPick` {kind, ship (suffix stripped from "Storm Fighter wing"), icon} → reload (dead again) → tick: the re-pick re-clicks the ship entry, ORDER fires with EXACTLY ONE api call (the re-pick itself makes none), the item auto-removes, `lastItems[0]` = {outcome removed, repick ok, repickShip}; insufficient resources after reload → re-pick ok but ORDER stays dead → no call, item kept (unknown); ship missing (name+icon edited) → repick not-found, kept; a non-production control item carries no repick fields. Exits non-zero unless every check passes | no |
 
 ## Prerequisites
 
@@ -110,6 +111,33 @@ node test/run-omniq-test.cjs    # expect: slotsRendered 10; countdown "tick in 6
                                 #         ['MISSIONS'] — the reported-bug regression);
                                 #         minimizedPersisted
                                 #         tickRowVisible false; pageErrors []
+node test/run-prodrepick-test.cjs # expect: pass true (exits non-zero on any
+                                #         failed check); initialDeadButton
+                                #         true (3 ships, ORDER onclick null,
+                                #         #prodcost hidden, pickCount 0);
+                                #         selectArmsOrder true ("Storm
+                                #         Fighter wing", handler live);
+                                #         capture: repPick {kind production,
+                                #         ship "Storm Fighter", icon ending
+                                #         /images/icons/production/401.jpg};
+                                #         reloadDeadButton true (dead again,
+                                #         repPick persisted); repickTick:
+                                #         order ['PROD ORDER Storm Fighter
+                                #         x1'], apiCalls exactly ['POST
+                                #         /production-queue'] (the re-pick
+                                #         added none), pickCount 1, shipname
+                                #         re-armed, lastItems[0] {outcome
+                                #         removed, repick ok, repickShip
+                                #         Storm Fighter}, slots 0; poorTick
+                                #         (resources drained after reload):
+                                #         zero calls, orderDead, slots 1 kept,
+                                #         repick ok / unknown; missingTick
+                                #         (ship+icon edited to nonexistent):
+                                #         repick not-found, pickCount 0,
+                                #         slots 1; controlTick (MISSIONS):
+                                #         fires, lastItems[0] outcome unknown
+                                #         with NO repick/repickShip fields;
+                                #         pageErrors []
 ```
 
 Every harness exits non-zero with a JSON `{error: …}` when its prerequisites
