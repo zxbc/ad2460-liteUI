@@ -176,12 +176,13 @@ async function slotRows(p) {
 	})));
 }
 
+let out = {}; // module-scoped so the fatal-error catch can dump partial progress
 (async () => {
 	await new Promise(r => server.listen(0, '127.0.0.1', r));
 	const port = server.address().port;
 	const chrome = findChrome();
 	const browser = await chromium.launch({ executablePath: chrome, headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] });
-	const out = {};
+	out = {};
 	try {
 		const p = await browser.newPage({ viewport: { width: 1280, height: 800 } });
 		const errs = [];
@@ -225,6 +226,12 @@ async function slotRows(p) {
 		await p.locator('#omniq-slots .omniq-slot.filled').first().locator('.omniq-x').click();
 		await p.waitForTimeout(450); // let the drop probe (400 ms) settle -> deterministic label
 		out.afterRemove = { rows: (await slotRows(p)).filter(r => r.filled).map(r => r.name), state: await p.evaluate(() => window.__omniq.state().slots) };
+
+		// park the window away from the right edge BEFORE the lock/minimize
+		// phases: the harness drags it +40px right there, and at the default
+		// right-edge position the header buttons would end up (fully) outside
+		// the 1280px viewport — later phases resize the window wider too.
+		await dragHeader(p, -700, 0);
 
 		// 7) lock: header drag must NOT move the window; unlock: it must
 		await p.click('#omniq-lock');
@@ -629,10 +636,57 @@ async function slotRows(p) {
 			rows: Array.from(document.querySelectorAll('#omniq-slots .omniq-slot.filled .omniq-name')).map(r => r.textContent)
 		}));
 
+		// 10d) v2.11.1: ~70% default footprint + native resizable window.
+		//      The header must FIT at the new default width (no overflow), and
+		//      a user resize must persist across reload while minimize still
+		//      collapses to the header row.
+		out.size = await p.evaluate(() => {
+			const w = document.getElementById('omniq-win');
+			const head = document.getElementById('omniq-head');
+			const t = document.getElementById('omniq-title');
+			const cs = getComputedStyle(w);
+			return {
+				width: Math.round(w.getBoundingClientRect().width),
+				height: Math.round(w.getBoundingClientRect().height),
+				resize: cs.resize,
+				overflow: cs.overflowY,
+				headFits: head.scrollWidth <= head.clientWidth + 1,
+				titleTruncated: t.scrollWidth > t.clientWidth + 1,
+				titleText: t.textContent
+			};
+		});
+		// simulate a user resize (the CSS grip does exactly this) -> persists
+		await p.evaluate(() => {
+			const w = document.getElementById('omniq-win');
+			w.style.width = '280px';
+			w.style.height = '340px';
+		});
+		await p.waitForTimeout(600); // ResizeObserver debounce
+		await p.reload();
+		await p.waitForSelector('#omniq-win', { timeout: 5000 });
+		await p.waitForTimeout(300);
+		out.sizeResized = await p.evaluate(() => ({
+			width: Math.round(document.getElementById('omniq-win').getBoundingClientRect().width),
+			height: Math.round(document.getElementById('omniq-win').getBoundingClientRect().height)
+		}));
+		// minimize with a saved height: must still collapse to the header row
+		await p.click('#omniq-min');
+		await p.waitForTimeout(150);
+		out.sizeMinimized = await p.evaluate(() => {
+			const w = document.getElementById('omniq-win');
+			return {
+				height: Math.round(w.getBoundingClientRect().height),
+				slotsVisible: document.getElementById('omniq-slots').offsetParent !== null
+			};
+		});
+		await p.click('#omniq-min'); // restore
+		await p.waitForTimeout(150);
+		out.sizeRestored = await p.evaluate(() => Math.round(document.getElementById('omniq-win').getBoundingClientRect().height));
+
 		out.pageErrors = errs;
 	} finally {
 		await browser.close();
 		server.close();
 	}
 	console.log(JSON.stringify(out, null, 2));
-})().catch(e => { console.log(JSON.stringify({ fatal: String(e) })); server.close(); process.exit(1); });
+})().catch(e => { out.fatal = String(e); out.pageErrors = out.pageErrors || []; console.log(JSON.stringify(out, null, 2)); server.close(); process.exit(1); });

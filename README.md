@@ -136,7 +136,7 @@ A floating 10-slot action queue, for putting recurring UI actions on a timer:
     a poll call landing inside a 120 ms window can flip an otherwise-unknown
     item to success (low probability), and `quiet:true` failures are only
     visible on browsers with `responseStatus` (Firefox 129+/Chrome 109+).
-- **Manage:** `×` removes one item (queue compacts), `clear all` empties it.
+- **Manage:** `×` removes one item (queue compacts), `clear` empties it.
   Attempts are made without discrimination — an element that can't be found is
   marked (amber flash) and stays in the queue for you to remove; succeeded
   items remove themselves (above); the tick summary shows fired/missed/errored
@@ -166,7 +166,11 @@ A floating 10-slot action queue, for putting recurring UI actions on a timer:
   window to just its top (header) row — slots, footer and the tick slider hide,
   the tick keeps running while it is collapsed, and `▢` restores it. Slots,
   position, lock, minimized state and the tick interval persist across reloads
-  (localStorage).
+  (localStorage). **Size (v2.11.1):** the window is ~70% of its previous
+  footprint (≈226×280px, compact `QUEUE` title, one-line footer hint) and
+  **resizable** — drag the native corner grip (bottom-right) to any size
+  (min 176×112); your size persists across reloads. Minimized still collapses
+  to the header row regardless of a saved size.
 
 Element identity survives the game's re-renders via a fingerprint (tag + id +
 first class + text + the nearest ancestor id — the button's panel context),

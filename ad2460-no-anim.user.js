@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AD2460 — Disable UI animations
 // @namespace    https://www.ad2460.com/
-// @version      2.11.0
+// @version      2.11.1
 // @description  Kills every AD2460 UI animation (panels/slides/fades appear instantly) + adds the OMNI-QUEUE: a floating window with 10 slots — drag any interface button into it and the queued actions are replayed on your chosen interval (slider 0–10 min; 0 pauses), with a live countdown, descriptive slot labels, and automatic removal of items whose tick activation succeeded. Production/research/development/facility ORDER buttons re-pick their selected item automatically after a page refresh. A header toggle disables drag registration when the game's own drags (fleet ship dragging) conflict with it.
 // @author       a3dess
 // @match        https://www.ad2460.com/*
@@ -105,12 +105,22 @@
  *   is cancelled, and the native dragstart/selectstart/click handlers go
  *   inert. The queue itself (tick, replay, persistence) keeps running; the
  *   state persists in localStorage.
+ *
+ * v2.11.1 — smaller default footprint + resizable window.
+ *
+ *   The window is scaled to ~70% of its 2.11.0 size (width 312 -> 224px,
+ *   body font 12 -> 10px, paddings trimmed; the title ellipsizes instead of
+ *   overflowing when narrow) and gains the native CSS `resize: both` corner
+ *   grip: drag it to resize freely (min 176x112). The user's size persists
+ *   in localStorage via a ResizeObserver (the auto size is never persisted,
+ *   and the collapsed minimized size never is either); minimized still
+ *   collapses to the header row regardless of a saved height.
  */
 
 (function () {
 	'use strict';
 
-	var VERSION = '2.11.0';
+	var VERSION = '2.11.1';
 
 	/* ---------- 0. target window + load diagnostics ---------- */
 
@@ -671,6 +681,7 @@
 		var locked = false;
 		var minimized = false; // collapsed to the top (header) row; the tick keeps running
 		var dragOff = false;   // v2.11.0: long-press drag registration disabled (header toggle)
+		var winW = 0, winH = 0; // v2.11.1: user-set window size via the resize grip; 0 = CSS auto
 		var pos = null;       // {x,y} in css px; null = default CSS position (right side)
 		var lastTickAt = 0;
 		var lastCounts = { ok: 0, miss: 0, err: 0 };
@@ -715,6 +726,8 @@
 				if (s && typeof s.locked === 'boolean') { locked = s.locked; }
 				if (s && typeof s.minimized === 'boolean') { minimized = s.minimized; }
 				if (s && typeof s.dragOff === 'boolean') { dragOff = s.dragOff; }
+				if (s && typeof s.winW === 'number' && s.winW > 0) { winW = s.winW; }
+				if (s && typeof s.winH === 'number' && s.winH > 0) { winH = s.winH; }
 				if (s && typeof s.tickMin === 'number' && s.tickMin >= 0 && s.tickMin <= 10) { tickMin = Math.round(s.tickMin); }
 				if (s && s.pos && typeof s.pos.x === 'number' && typeof s.pos.y === 'number') { pos = { x: s.pos.x, y: s.pos.y }; }
 			} catch (e) { /* corrupted store -> fresh start */ }
@@ -727,7 +740,9 @@
 					minimized: minimized,
 					dragOff: dragOff,
 					tickMin: tickMin,
-					pos: pos
+					pos: pos,
+					winW: winW,
+					winH: winH
 				}));
 			} catch (e) { /* storage blocked/full */ }
 		}
@@ -1103,59 +1118,76 @@
 			return '(unnamed button)';
 		}
 
-		/* ---------- styles (no animations — the nuke would zero them anyway) ---------- */
+		/* ---------- styles (no animations — the nuke would zero them anyway) ----------
+		 * v2.11.1: the whole window is scaled to ~70% of its 2.11.0 footprint
+		 * (width 312 -> 224px, body font 12 -> 10px, paddings/fonts trimmed)
+		 * and is RESIZABLE via the native CSS `resize: both` corner grip —
+		 * the user's size persists (ResizeObserver + localStorage, see init).
+		 * The title truncates with an ellipsis instead of overflowing when the
+		 * window is narrow. */
 		var CSS = [
-			'#omniq-win { position: fixed; z-index: 2147483000; right: 14px; top: 90px; width: 312px;',
+			'#omniq-win { position: fixed; z-index: 2147483000; right: 14px; top: 90px; width: 224px;',
 			'  background: rgba(8,12,16,0.93); border: 1px solid #2c3e50; border-radius: 6px;',
-			'  color: #c8d4dc; font: 12px/1.45 system-ui, "Segoe UI", sans-serif;',
-			'  box-shadow: 0 4px 18px rgba(0,0,0,0.45); }',
+			'  color: #c8d4dc; font: 10px/1.4 system-ui, "Segoe UI", sans-serif;',
+			'  box-shadow: 0 4px 18px rgba(0,0,0,0.45);',
+			'  resize: both; overflow: auto; min-width: 176px; min-height: 112px; }',
 			'#omniq-win.omniq-dragging-win { opacity: 0.92; }',
 			/* tick-state border (v2.9.0): green = automatic tick armed,
 			   yellow = paused (slider at 0). Placed before the droptarget/
 			   over/full rules so transient drag states still win. */
 			'#omniq-win.omniq-ticking { border-color: #4d8659; }',
 			'#omniq-win.omniq-paused { border-color: #a3863e; }',
-			'#omniq-head { display: flex; align-items: center; gap: 6px; padding: 5px 8px;',
+			'#omniq-head { display: flex; align-items: center; gap: 3px; padding: 3px 5px;',
 			'  cursor: grab; border-bottom: 1px solid #22303c; user-select: none; -webkit-user-select: none; }',
 			'#omniq-win.omniq-locked #omniq-head { cursor: default; }',
 			'#omniq-win.omniq-min #omniq-slots, #omniq-win.omniq-min #omniq-foot, #omniq-win.omniq-min #omniq-tickrow { display: none; }',
-			'#omniq-title { flex: 1; font-weight: 600; font-size: 11px; letter-spacing: 0.08em; color: #8fb8d0; }',
+			/* minimized collapses to the header row regardless of a saved
+			   (resize-grip) height; the inline height returns on restore.
+			   resize:none while minimized — at header-row height the corner
+			   grip would sit exactly on the header's rightmost button and
+			   intercept its clicks. */
+			'#omniq-win.omniq-min { min-height: 0; height: auto !important; resize: none; }',
+			'#omniq-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;',
+			'  font-weight: 600; font-size: 10px; letter-spacing: 0.06em; color: #8fb8d0; }',
 			'#omniq-head button { background: #16222c; color: #9fb4c2; border: 1px solid #2c3e50; border-radius: 3px;',
-			'  font-size: 10px; padding: 2px 6px; cursor: pointer; font-family: inherit; }',
+			'  font-size: 9px; padding: 1px 5px; cursor: pointer; font-family: inherit; white-space: nowrap; }',
 			'#omniq-head button:hover { background: #1d2f3d; color: #dce8f0; }',
 			/* v2.11.0: drag-registration toggle — amber when OFF (registration
 			   disabled), so the state is legible at a glance. */
 			'#omniq-head button.omniq-dragoff { color: #a3863e; border-color: #57492c; }',
 			'#omniq-head button.omniq-dragoff:hover { background: #2c2718; color: #c9ae62; }',
-			'#omniq-slots { padding: 4px; display: flex; flex-direction: column; gap: 2px; }',
-			'.omniq-slot { display: flex; align-items: center; gap: 6px; min-height: 22px; padding: 2px 6px;',
+			'#omniq-slots { padding: 3px; display: flex; flex-direction: column; gap: 2px; }',
+			'.omniq-slot { display: flex; align-items: center; gap: 5px; min-height: 15px; padding: 1px 5px;',
 			'  border-radius: 3px; background: rgba(255,255,255,0.02); border: 1px solid transparent; }',
 			'.omniq-slot.filled { background: rgba(70,110,140,0.12); border-color: #24384a; }',
-			'.omniq-num { flex: none; width: 14px; text-align: right; color: #5a7386; font-size: 10px; }',
+			'.omniq-num { flex: none; width: 12px; text-align: right; color: #5a7386; font-size: 9px; }',
 			'.omniq-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
 			'.omniq-slot:not(.filled) .omniq-name { color: #41525f; }',
-			'.omniq-x { flex: none; background: none; border: none; color: #7a93a5; font-size: 13px; line-height: 1;',
+			'.omniq-x { flex: none; background: none; border: none; color: #7a93a5; font-size: 11px; line-height: 1;',
 			'  cursor: pointer; padding: 0 2px; font-family: inherit; }',
 			'.omniq-x:hover { color: #e08080; }',
 			'.omniq-slot.omniq-ok { border-color: #3f7a4f; background: rgba(60,140,80,0.18); }',
 			'.omniq-slot.omniq-miss { border-color: #7a5f3f; background: rgba(140,100,50,0.15); }',
 			'.omniq-slot.omniq-err { border-color: #7a3f3f; background: rgba(140,50,50,0.15); }',
-			'#omniq-foot { display: flex; justify-content: space-between; gap: 6px; padding: 4px 8px;',
-			'  border-top: 1px solid #22303c; color: #5a7386; font-size: 10px; }',
+			'#omniq-foot { display: flex; justify-content: space-between; gap: 5px; padding: 3px 6px;',
+			'  border-top: 1px solid #22303c; color: #5a7386; font-size: 9px; }',
+			/* the hint truncates instead of wrapping — the footer stays one line */
+			'#omniq-hint { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
+			'#omniq-last { flex: none; }',
 			/* tick-interval slider row (v2.9.0), at the very bottom */
-			'#omniq-tickrow { display: flex; align-items: center; gap: 6px; padding: 4px 8px;',
-			'  border-top: 1px solid #22303c; color: #5a7386; font-size: 10px; color-scheme: dark; }',
-			'#omniq-tickrow #omniq-tickslider { flex: 1; min-width: 0; height: 14px; cursor: pointer;',
+			'#omniq-tickrow { display: flex; align-items: center; gap: 5px; padding: 3px 6px;',
+			'  border-top: 1px solid #22303c; color: #5a7386; font-size: 9px; color-scheme: dark; }',
+			'#omniq-tickrow #omniq-tickslider { flex: 1; min-width: 0; height: 12px; cursor: pointer;',
 			'  accent-color: #4f86ad; }',
 			'#omniq-win.omniq-ticking #omniq-tickslider { accent-color: #4d8659; }',
 			'#omniq-win.omniq-paused #omniq-tickslider { accent-color: #a3863e; }',
-			'#omniq-tickrow #omniq-tickval { flex: none; width: 34px; text-align: right; color: #8fb8d0; }',
+			'#omniq-tickrow #omniq-tickval { flex: none; width: 26px; text-align: right; color: #8fb8d0; }',
 			'#omniq-win.omniq-droptarget { border-color: #4f86ad; }',
 			'#omniq-win.omniq-over { border-color: #6fae6f; box-shadow: 0 0 0 2px rgba(111,174,111,0.4), 0 4px 18px rgba(0,0,0,0.45); }',
 			'#omniq-win.omniq-full { border-color: #ae6f6f; }',
 			'#omniq-tip { position: fixed; z-index: 2147483002; display: none; pointer-events: none;',
-			'  max-width: 300px; background: #101c26; color: #c8dce8; border: 1px solid #3a5568;',
-			'  border-radius: 4px; padding: 4px 8px; font: 11px/1.4 system-ui, sans-serif;',
+			'  max-width: 240px; background: #101c26; color: #c8dce8; border: 1px solid #3a5568;',
+			'  border-radius: 4px; padding: 3px 7px; font: 10px/1.4 system-ui, sans-serif;',
 			'  box-shadow: 0 2px 10px rgba(0,0,0,0.5); }',
 			'html.omniq-selectoff, html.omniq-selectoff * { user-select: none !important; -webkit-user-select: none !important; }'
 		].join('\n');
@@ -1227,9 +1259,11 @@
 
 		function updateFoot() {
 			if (!footHint) { return; }
+			// compact one-line hint (v2.11.1): the footer truncates, never wraps
+			var tick = tickMin > 0 ? 'tick ' + tickMin + 'm' : 'tick paused';
 			footHint.textContent = dragOff
-				? 'drag registration off · ' + (tickMin > 0 ? 'ticks every ' + tickMin + 'm' : 'tick paused')
-				: 'hold a button ≈½s → drag here · ' + (tickMin > 0 ? 'ticks every ' + tickMin + 'm' : 'tick paused');
+				? 'drag off · ' + tick
+				: 'hold ≈½s → drag · ' + tick;
 		}
 
 		/* ---------- tick interval (v2.9.0) ----------
@@ -1331,6 +1365,14 @@
 			pos = { x: x, y: y };
 		}
 
+		/* v2.11.1: re-apply a user-set size (resize grip) saved in localStorage;
+		   0/absent = the CSS auto size. */
+		function applySize() {
+			if (!win) { return; }
+			if (winW > 0) { win.style.width = winW + 'px'; }
+			if (winH > 0) { win.style.height = winH + 'px'; }
+		}
+
 		function buildUI() {
 			var head = document.head || document.documentElement;
 			if (!document.getElementById('omniq-style')) {
@@ -1347,12 +1389,13 @@
 			hd.id = 'omniq-head';
 			var title = document.createElement('span');
 			title.id = 'omniq-title';
-			title.textContent = 'OMNI-QUEUE';
+			title.textContent = 'QUEUE'; // compact (v2.11.1); full brand in the hover attribute
+			title.title = 'OMNI-QUEUE';
 			hd.appendChild(title);
 			var clearBtn = document.createElement('button');
 			clearBtn.id = 'omniq-clear';
 			clearBtn.type = 'button';
-			clearBtn.textContent = 'clear all';
+			clearBtn.textContent = 'clear'; // was "clear all" — compacted in v2.11.1
 			clearBtn.title = 'Remove all queued items';
 			lockBtn = document.createElement('button');
 			lockBtn.id = 'omniq-lock';
@@ -1474,9 +1517,7 @@
 			updateDragBtn();
 			updateFoot();
 			saveState();
-			flashFoot(dragOff
-				? 'drag registration off — drags belong to the game now'
-				: 'drag registration on — hold a button ≈½s and drag it here', 2200);
+			flashFoot(dragOff ? 'drag registration off' : 'drag registration on', 2200);
 		}
 		function updateDragBtn() {
 			if (!dragBtn) { return; }
@@ -2111,6 +2152,32 @@
 			if (drag) { ev.preventDefault(); }
 		}, true);
 
+		/* v2.11.1: persist the user's resize (native CSS `resize: both` grip on
+		   the window). The FIRST observer fire reports the auto size — that is
+		   never persisted; only a subsequent change (a real user resize) is,
+		   debounced so a drag-resize writes once. Without ResizeObserver the
+		   window still resizes, it just won't survive a reload. */
+		function watchWindowSize() {
+			try {
+				if (!win || typeof ResizeObserver !== 'function') { return; }
+				var seen = false, timer = null;
+				var ro = new ResizeObserver(function () {
+					if (!seen) { seen = true; return; }
+					var r = win.getBoundingClientRect();
+					var w = Math.round(r.width), h = Math.round(r.height);
+					if (timer) { clearTimeout(timer); }
+					timer = setTimeout(function () {
+						// never persist the collapsed (minimized) size — that
+						// would strand a short height on restore
+						if (!win || !win.isConnected || win.classList.contains('omniq-min')) { return; }
+						winW = w; winH = h;
+						saveState();
+					}, 250);
+				});
+				ro.observe(win);
+			} catch (e) { /* no RO -> resizing simply won't persist */ }
+		}
+
 		/* ---------- init ---------- */
 		function init() {
 			loadState();
@@ -2121,6 +2188,8 @@
 			buildUI();
 			renderSlots();
 			applyPos();
+			applySize();
+			watchWindowSize();
 			updateLockBtn();
 			updateMinBtn();
 			updateDragBtn();
