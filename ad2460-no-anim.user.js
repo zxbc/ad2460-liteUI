@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         AD2460 — Disable UI animations
 // @namespace    https://www.ad2460.com/
-// @version      2.9.3
-// @description  Kills every AD2460 UI animation (panels/slides/fades appear instantly) + adds the OMNI-QUEUE: a floating window with 10 slots — drag any interface button into it and the queued actions are replayed on your chosen interval (slider 0–10 min; 0 pauses), with a live countdown, descriptive slot labels, and automatic removal of items whose tick activation succeeded. Production ORDER buttons re-pick their ship automatically after a page refresh.
+// @version      2.10.0
+// @description  Kills every AD2460 UI animation (panels/slides/fades appear instantly) + adds the OMNI-QUEUE: a floating window with 10 slots — drag any interface button into it and the queued actions are replayed on your chosen interval (slider 0–10 min; 0 pauses), with a live countdown, descriptive slot labels, and automatic removal of items whose tick activation succeeded. Production/research/development/facility ORDER buttons re-pick their selected item automatically after a page refresh.
 // @author       a3dess
 // @match        https://www.ad2460.com/*
 // @match        https://ad2460.com/*
@@ -80,12 +80,25 @@
  *   matchMedia fake answers false to prefers-reduced-motion:no-preference
  *   (answering yes to both is self-contradictory), and the auto-diag logs
  *   origin+pathname only (a URL query can carry tokens).
+ *
+ * v2.10.0 — re-pick for research / development / facility.
+ *
+ *   The other three order panels use the same select-to-arm pattern
+ *   (#rescost / #devcost / #faccost: the onclick is attached only when the
+ *   item is clicked, and the selection resets on load), so the v2.9.2
+ *   production re-pick is generalized: captureRepPick records
+ *   {kind, name, icon} for all four panels (names de-suffixed — " drone"/
+ *   " wing" for production, " Lvl N" for facilities), and each tick re-clicks
+ *   the captured item's list entry before clicking the order button. The
+ *   v2.9.2 payload field `ship` migrates to `name` on load; lastItems now
+ *   reports `repickName`. Items queued before 2.10.0 in the non-production
+ *   panels carry no capture — re-add them once.
  */
 
 (function () {
 	'use strict';
 
-	var VERSION = '2.9.3';
+	var VERSION = '2.10.0';
 
 	/* ---------- 0. target window + load diagnostics ---------- */
 
@@ -671,7 +684,11 @@
 						if (!it || typeof it !== 'object') { return false; }
 						if (!it.fp || typeof it.fp !== 'object' || typeof it.fp.tag !== 'string' || !/^[a-z]+$/i.test(it.fp.tag)) { return false; }
 						if (it.repPick != null) {
-							var okRep = it.repPick.kind === 'production' && typeof it.repPick.ship === 'string' && it.repPick.ship.length > 0;
+							// v2.9.2 items stored the item under `ship`; v2.10.0
+							// renamed it to `name` — migrate rather than lose them.
+							if (typeof it.repPick.ship === 'string' && !it.repPick.name) { it.repPick.name = it.repPick.ship; }
+							var okRep = !!(it.repPick.kind && REPICK_PANELS[it.repPick.kind] &&
+								typeof it.repPick.name === 'string' && it.repPick.name.length > 0);
 							if (!okRep) { it.repPick = null; }
 							else if (it.repPick.icon != null && typeof it.repPick.icon !== 'string') { it.repPick.icon = null; }
 						}
@@ -799,93 +816,121 @@
 			return null;
 		}
 
-		/* ---------- v2.9.2: production auto re-pick ----------
-		 * The game attaches the production ORDER button's handler only inside
-		 * productionItemClick (a ship-list click), and the selection resets to 0
-		 * on every load — after a refresh the button is dead and a queued
-		 * production item can never fire. At drag time we capture WHICH ship was
-		 * selected; at tick time we click that ship's list entry first (the list
-		 * is rebuilt on load), which synchronously re-activates ORDER, then
-		 * click ORDER as usual. productionItemClick makes NO server calls, so
-		 * the re-pick never pollutes the attribution window. Pure DOM — safe in
-		 * the isolated world. */
+		/* ---------- v2.9.2 / v2.10.0: selection auto re-pick ----------
+		 * The game arms these order buttons only when the corresponding item
+		 * is clicked (productionItemClick / researchItemClick /
+		 * developmentItemClick / facilityItemClick via facilityContainerClick),
+		 * and the selection state resets to 0 on every load — after a refresh
+		 * the buttons are dead (research/dev/facility pop an error box instead)
+		 * and queued items for those panels can never fire. At drag time we
+		 * capture WHICH item was selected (the selected-item panel name,
+		 * de-suffixed, plus the list icon src); at tick time we re-click that
+		 * item's list entry FIRST (the game rebuilds lists on load), which
+		 * synchronously re-arms the button — then click the button as usual.
+		 * The item-click handlers make NO server calls (verified in the game
+		 * source), so tick attribution is unaffected. Pure DOM — safe in the
+		 * isolated world. Production shipped in 2.9.2; research/development/
+		 * facility were generalized in 2.10.0 (payload field `ship` -> `name`,
+		 * migrated on load). */
 
-		// is `el` (the dragged node) the production ORDER button family?
-		// #prodcostbutton / #prodcostbutton5 / #prodcostbutton10 inside #prodcost.
-		function prodOrderButtonInfo(el) {
+		var REPICK_PANELS = {
+			production:  { nameEl: 'production_selected_ship_stat_shipname',        suffix: /\s+(drone|wing)$/i, list: '#production_list_container .selectionitem' },
+			research:    { nameEl: 'research_selected_item_stat_researchname',      suffix: null,                list: '#research_list_container .selectionitem' },
+			development: { nameEl: 'development_selected_item_stat_developmentname', suffix: null,               list: '#development_list_container .selectionitem' },
+			facility:    { nameEl: 'facility_selected_item_stat_facilityname',      suffix: /\s+Lvl\s+\d+$/i,    list: '#facility_list_container .facility_item' }
+		};
+
+		// which order panel (if any) does the dragged node belong to?
+		// production: #prodcostbutton[5|10] inside #prodcost (onclick lives on
+		// the children); research/dev/facility: onclick lives on the container
+		// itself (#rescost / #devcost / #faccost, with .costbutton >
+		// .buttontext children).
+		function orderPanelKind(el) {
 			var n = el, d = 0;
 			while (n && n !== document.body && d < 8) {
-				if (n.id && (n.id === 'prodcost' || /^prodcostbutton/.test(n.id))) { return n.id; }
+				if (n.id) {
+					if (n.id === 'prodcost' || /^prodcostbutton/.test(n.id)) { return 'production'; }
+					if (n.id === 'rescost') { return 'research'; }
+					if (n.id === 'devcost') { return 'development'; }
+					if (n.id === 'faccost') { return 'facility'; }
+				}
 				n = n.parentElement;
 				d++;
 			}
 			return null;
 		}
 
-		// the ship currently shown in the selected-ship panel, de-suffixed
-		// (the game appends " drone" for ids 402/404/406 and " wing" for
-		// Fighter/Corvette classes; the list's img alt is the bare name).
-		function selectedProdShipName() {
+		// the item currently shown in the panel's selected-item area,
+		// de-suffixed (production appends " drone"/" wing", facility appends
+		// " Lvl N"; research/development are bare definitionNames).
+		function selectedRepickName(kind) {
+			var cfg = REPICK_PANELS[kind];
+			if (!cfg) { return null; }
 			try {
-				var el = document.getElementById('production_selected_ship_stat_shipname');
+				var el = document.getElementById(cfg.nameEl);
 				var name = normText(el ? el.textContent : '');
 				if (!name) { return null; }
-				return name.replace(/\s+(drone|wing)$/i, '');
+				if (cfg.suffix) { name = name.replace(cfg.suffix, ''); }
+				return name || null;
 			} catch (e) { return null; }
 		}
 
-		// find the ship's entry in the (rebuilt-on-load) production list.
-		// Primary: the captured icon src (contains the ship id). Fallbacks:
-		// img alt, then the first line of img title — both are the bare
-		// definitionName, unique per ship.
-		function findProdSelectionItem(baseName, iconSrc) {
+		// find an item's entry in the (rebuilt-on-load) list. Primary: the
+		// captured icon src (contains the item id). Fallbacks: alt, then the
+		// first line of title — the bare definitionName, unique per item.
+		// Production/research/development carry those on their <img>; facility
+		// entries carry title/alt on the entry div itself (its bg img has
+		// neither), so both sources are checked.
+		function findRepickEntry(kind, name, iconSrc) {
+			var cfg = REPICK_PANELS[kind];
+			if (!cfg) { return null; }
 			var items;
-			try { items = document.querySelectorAll('#production_list_container .selectionitem'); }
+			try { items = document.querySelectorAll(cfg.list); }
 			catch (e) { items = []; }
-			var i, img;
+			var i, img, v;
 			if (iconSrc) {
 				for (i = 0; i < items.length; i++) {
 					img = items[i].querySelector('img');
 					if (img && img.src === iconSrc) { return items[i]; }
 				}
 			}
-			for (i = 0; i < items.length; i++) {
-				img = items[i].querySelector('img');
-				if (img && baseName && normText(img.getAttribute('alt')) === baseName) { return items[i]; }
-			}
-			for (i = 0; i < items.length; i++) {
-				img = items[i].querySelector('img');
-				if (!img) { continue; }
-				var first = normText((img.getAttribute('title') || '').split('\n')[0]);
-				if (baseName && first === baseName) { return items[i]; }
+			for (var pass = 0; pass < 2; pass++) {
+				for (i = 0; i < items.length; i++) {
+					img = items[i].querySelector('img');
+					v = (img ? img.getAttribute(pass === 0 ? 'alt' : 'title') : null) || items[i].getAttribute(pass === 0 ? 'alt' : 'title');
+					if (name && v && normText(v.split('\n')[0]) === name) { return items[i]; }
+				}
 			}
 			return null;
 		}
 
-		// capture at drag time: only for the production ORDER button family,
-		// only when a ship is actually selected. Returns null otherwise.
+		// capture at drag time: only for the four order-panel families, only
+		// when an item is actually selected. Returns null otherwise.
 		function captureRepPick(el) {
-			if (!prodOrderButtonInfo(el)) { return null; }
-			var ship = selectedProdShipName();
-			if (!ship) { return null; }
+			var kind = orderPanelKind(el);
+			if (!kind) { return null; }
+			var name = selectedRepickName(kind);
+			if (!name) { return null; }
 			var icon = null;
-			var entry = findProdSelectionItem(ship, null);
+			var entry = findRepickEntry(kind, name, null);
 			if (entry) {
 				var img = entry.querySelector('img');
 				if (img && img.src) { icon = img.src; }
 			}
-			return { kind: 'production', ship: ship, icon: icon };
+			return { kind: kind, name: name, icon: icon };
 		}
 
-		// tick time: re-click the captured ship so the game re-activates ORDER.
-		// Idempotent — safe even when the button is already live. Never throws.
-		function repickProduction(rp) {
-			var ship = (rp && rp.ship) || null;
+		// tick time: re-click the captured item's entry so the game re-arms the
+		// order button. Idempotent — safe even when the button is already live.
+		// Never throws.
+		function repickItem(rp) {
+			var kind = (rp && rp.kind) || null;
+			var name = (rp && rp.name) || null;
 			var entry = null;
-			try { entry = findProdSelectionItem(ship, rp && rp.icon); } catch (e) { entry = null; }
-			if (!entry) { return { ship: ship, found: false }; }
-			try { entry.click(); return { ship: ship, found: true }; }
-			catch (e) { return { ship: ship, found: true, err: true }; }
+			try { entry = findRepickEntry(kind, name, rp && rp.icon); } catch (e) { entry = null; }
+			if (!entry) { return { kind: kind, name: name, found: false }; }
+			try { entry.click(); return { kind: kind, name: name, found: true }; }
+			catch (e) { return { kind: kind, name: name, found: true, err: true }; }
 		}
 
 		/* ---------- location context: describe WHERE a button sits ----------
@@ -1777,16 +1822,17 @@
 			return false;
 		}
 
-		// per-item lastItems record, folded with the v2.9.2 re-pick outcome when
-		// this tick attempted one: repick 'ok' (ship re-clicked, ORDER re-armed),
-		// 'not-found' (ship not in the list — panel closed/filtered/renamed) or
-		// 'err'. Items without a capture (pre-2.9.2, non-production) are unchanged.
+		// per-item lastItems record, folded with the re-pick outcome when this
+		// tick attempted one: repick 'ok' (item re-clicked, button re-armed),
+		// 'not-found' (item not in the list — panel closed/filtered/renamed) or
+		// 'err'. Items without a capture (pre-2.9.2, non-order buttons) are
+		// unchanged.
 		function itemWithRepick(it, i2, outcome, run) {
 			var rec = { name: it.name, outcome: outcome };
 			var rp = run && run.repick && run.repick[i2];
 			if (rp) {
 				rec.repick = rp.err ? 'err' : (rp.found ? 'ok' : 'not-found');
-				rec.repickShip = rp.ship || null;
+				rec.repickName = rp.name || null;
 			}
 			return rec;
 		}
@@ -1891,13 +1937,14 @@
 		}
 		function tickItem(list, i) {
 			var item = list[i];
-			// v2.9.2: production auto re-pick — re-select the captured ship so the
-			// game re-activates the ORDER button (dead after a page refresh).
-			// Runs BEFORE the attribution mark; productionItemClick makes no
-			// server calls, so the window stays clean. Idempotent when already
-			// selected; not-found is not an error — the item is simply kept.
-			if (item.repPick && item.repPick.kind === 'production') {
-				var rp = repickProduction(item.repPick);
+			// v2.9.2/v2.10.0: selection auto re-pick — re-select the captured
+			// item so the game re-arms the order button (dead after a page
+			// refresh). Runs BEFORE the attribution mark; the item-click
+			// handlers make no server calls, so the window stays clean.
+			// Idempotent when already selected; not-found is not an error —
+			// the item is simply kept.
+			if (item.repPick && item.repPick.kind && REPICK_PANELS[item.repPick.kind]) {
+				var rp = repickItem(item.repPick);
 				if (tickRun) { tickRun.repick[i] = rp; }
 			}
 			var el = resolveFp(item.fp, item.el);

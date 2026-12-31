@@ -131,22 +131,26 @@ A floating 10-slot action queue, for putting recurring UI actions on a timer:
   marked (amber flash) and stays in the queue for you to remove; succeeded
   items remove themselves (above); the tick summary shows fired/missed/errored
   counts.
-- **Production auto re-pick (v2.9.2):** the game arms the production ORDER
-  button's handler only when a ship is clicked (`productionItemClick`), and the
-  selected-ship state resets to 0 on every page load — so after a refresh the
-  ORDER button is dead and a queued production item can never fire. The queue
-  now captures **which ship** was selected at drag time (the selected-ship
-  panel name, de-suffixed, plus its list icon); on every tick it re-clicks that
-  ship's list entry first — which synchronously re-arms ORDER — then clicks
-  ORDER. The re-pick makes no server calls (verified in the game source), so
-  outcome attribution is unaffected; `state().lastItems` carries the per-item
-  `repick` outcome (`ok` / `not-found` / `err`) and `repickShip` for
-  diagnostics. Pure shared-DOM code — works in the isolated world. Caveats:
-  game-specific and markup-sensitive (it keys off `#production_list_container`,
-  the selected-ship panel name and the `#prodcostbutton*` family); production
-  only for now — research/development/facility buttons have the same
-  select-to-arm pattern and can follow; items saved **before v2.9.2** carry no
-  capture — re-add them once after updating.
+- **Selection auto re-pick (v2.9.2, generalized v2.10.0):** the game arms each
+  order panel's button only when its item is clicked (`productionItemClick` /
+  `researchItemClick` / `developmentItemClick` / `facilityItemClick`), and the
+  selection state resets to 0 on every page load — so after a refresh the
+  button is dead (research/dev/facility pop an error box instead) and a queued
+  item can never fire. The queue captures **which item** was selected at drag
+  time (the panel's selected-item name, de-suffixed — " drone"/" wing" for
+  production, " Lvl N" for facilities — plus its list icon); on every tick it
+  re-clicks that item's list entry first — which synchronously re-arms the
+  button — then clicks the button. The re-pick makes no server calls (verified
+  in the game source for all four handlers), so outcome attribution is
+  unaffected; `state().lastItems` carries the per-item `repick` outcome
+  (`ok` / `not-found` / `err`) and `repickName` for diagnostics. Pure
+  shared-DOM code — works in the isolated world. Caveats: game-specific and
+  markup-sensitive (keys off the four list containers, the selected-item name
+  elements and the `#prodcostbutton*` / `#rescost` / `#devcost` / `#faccost`
+  families); v2.10.0 renamed the payload field `ship` → `name` and migrates
+  saved v2.9.2 production items automatically — but items queued **before
+  v2.9.2** (no capture at all) or **before v2.10.0 in the non-production
+  panels** carry no capture — re-add them once after updating.
 - **Window:** drag it anywhere by the header; the `unlocked/locked` button
   freezes the position (defaults to unlocked); the `–` button minimizes the
   window to just its top (header) row — slots, footer and the tick slider hide,
@@ -177,7 +181,7 @@ not completed).
 ## Repo layout
 
 ```
-ad2460-no-anim.user.js   the userscript (v2.9.3) — install this
+ad2460-no-anim.user.js   the userscript (v2.10.0) — install this
 docs/animation-system.md how the game animates + the full fix history
 test/                    six headless-Chromium harnesses + probes
   └── README.md          what each harness proves, how to run them
