@@ -1,0 +1,11 @@
+# Generated fixture copies — never commit
+# (userscript copies for the page fixtures; game modules via fetch-fixtures.cjs)
+test/ad2460-no-anim.user.js
+test/frame/ad2460-no-anim.user.js
+test/fx.js
+test/dom.js
+test/frame/fx.js
+test/frame/dom.js
+
+node_modules/
+*.log

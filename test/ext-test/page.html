@@ -1,0 +1,14 @@
+<!doctype html><html><head><meta charset="utf-8"></head><body>
+<div id="box" style="position:absolute;left:0;top:0;width:50px;height:50px;background:red;"></div>
+<script>
+  // page-world WAAPI animation, 60s long so it CANNOT finish naturally during the test.
+  // Only a content-script finish()/cancel() can cut it short.
+  window.__pageFinished = false;
+  var a = document.getElementById('box').animate(
+    [{ transform: 'translateX(0px)' }, { transform: 'translateX(200px)' }],
+    { duration: 60000, fill: 'forwards', easing: 'linear' }
+  );
+  a.onfinish = function () { window.__pageFinished = true; };
+  window.__pageAnimCount = document.getElementById('box').getAnimations().length;
+</script>
+</body></html>

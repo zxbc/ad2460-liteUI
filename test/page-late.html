@@ -1,0 +1,23 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>AD2460 no-anim test — LATE INJECTION (fx.js loads BEFORE userscript)</title>
+<!-- This is the dangerous ordering: fx.js has already defined `fx` when the
+     userscript runs. A naive accessor trap would shadow fx with undefined and
+     break the game. The v2 trap must fall back to the real fx. -->
+<script src="dom.js"></script>
+<script src="fx.js"></script>
+<script src="ad2460-no-anim.user.js"></script>
+<style>
+	@keyframes testspin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+	<div id="box" style="position:absolute;left:0;top:0;width:50px;height:50px;background:red;opacity:1"></div>
+	<div id="scrollhost" style="height:100px;overflow:auto;border:1px solid #ccc;width:200px">
+		<div style="height:800px;background:#eee"></div>
+		<div id="scrolltarget" style="height:50px;background:red">target</div>
+	</div>
+</body>
+</html>

@@ -1,0 +1,59 @@
+# Tests
+
+Four headless-Chromium harnesses + one probe, each proving one link of the
+chain from "the game animates" to "the script makes it instant". All output
+JSON on stdout.
+
+| Harness | Proves | Needs game fixtures? |
+|---|---|---|
+| `run-test.cjs` | Page-world path: against the **real** `fx.js`/`dom.js`, every chain form (panelscript-style delay+transition, fadeIn/Out, slideUp/Down, fadeTo, toggle/show, object-form and props-carried durations, queues) lands instantly with end styles + callbacks intact; the **control page still animates** (causality); late injection (fx.js loaded *before* the userscript) also gets patched | yes |
+| `run-frame-test.cjs` | Frame search: userscript in the parent, `fx` in a same-origin child iframe → `findFxWindow()` locates and patches the child's fx; the child's 5000 ms transition lands instantly with its callback fired | yes |
+| `run-ext-test.cjs` | Cross-world mechanism: a **real MV3 extension** (content script = isolated world) sees the page's WAAPI animation via `getAnimations()`, `finish()` jumps it to the end state, and the page-world `onfinish` fires | no |
+| `run-sweep-test.cjs` | The sweep path (the CSP/content-script scenario): animations created via the `Animation` constructor — which **bypasses** the userscript's `Element.prototype.animate` hook, so they genuinely run — are ended by `document.getAnimations()`+`finish()`; baseline poll and interaction burst both work; `animationsFinished` climbs | no |
+| `cascade-probe.cjs` | Empirical basis for the CSS-nuke choice: CSS `!important` overrides a running WAAPI animation; inline-style forcing does not | no |
+
+## Prerequisites
+
+- **Node.js 18+** (the harnesses use global `fetch` in `fetch-fixtures.cjs`).
+- **A Chromium binary.** The harnesses were built in the OpenChamber sandbox,
+  where `playwright-core` lives in `/home/openchamber/browser-sim/node_modules`
+  and Chromium in `/home/openchamber/.cache/ms-playwright`. Those are the
+  defaults; override with environment variables (see `harness-env.cjs`):
+  - `BROWSER_SIM_BASE` — directory whose `node_modules/` contains
+    `playwright-core` (e.g. a local `npm i playwright-core` folder)
+  - `PLAYWRIGHT_CACHE` — directory containing `chromium-<n>/chrome-linux64/chrome`
+  - `CHROME_PATH` — explicit executable; skips the cache search
+- `run-ext-test.cjs` needs Chromium extension support (headless new does).
+
+## Fixtures
+
+`run-test.cjs` and `run-frame-test.cjs` run against the game's **real**
+`fx.js`/`dom.js`. Those modules belong to ad2460.com and are not committed
+(see `NOTICE.md`); fetch them once:
+
+```bash
+node test/fetch-fixtures.cjs        # writes test/{fx,dom}.js + test/frame/{fx,dom}.js
+```
+
+The userscript copies the fixtures reference are copied from the repo root
+automatically at harness start (gitignored).
+
+## Running
+
+```bash
+node test/run-test.cjs          # expect: patched.marker true, mode "fx-patched",
+                                #         control.chainStillRunning true, zero pageErrors
+node test/run-frame-test.cjs    # expect: patchedMarkerWait true, fxSource "other-frame",
+                                #         childDone.callbackRan true, transform translate(100px)
+node test/run-ext-test.cjs      # expect: nAnims 1, finishErr null,
+                                #         transform 0 -> 200, pageWorld.pageFinished true
+node test/run-sweep-test.cjs    # expect: runningAtStart.playState "running",
+                                #         baseline+click finished, animationsFinished 1 then 2
+node test/cascade-probe.cjs     # expect: midAnimation.pinTransform "none" (CSS !important
+                                #         beats a running WAAPI anim) while animTransform is
+                                #         mid-flight; inlineForced.transform stays mid-flight
+                                #         (inline styles do NOT beat WAAPI)
+```
+
+Every harness exits non-zero with a JSON `{error: …}` when its prerequisites
+are missing (no Chromium, no fixtures) rather than crashing.
