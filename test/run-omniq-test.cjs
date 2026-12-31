@@ -565,6 +565,70 @@ async function slotRows(p) {
 		};
 		await p.click('#omniq-min'); // restore
 
+		// 10c) v2.11.0 drag-registration toggle: "drag on"/"drag off" disables
+		//      the long-press capture (which can interfere with the game's OWN
+		//      drags, e.g. fleet ship dragging). While OFF: no press/drag ever
+		//      arms (no droptarget highlight, no page-wide selectoff), normal
+		//      clicks and the tick keep working, the state persists; while ON
+		//      again: drags register as before.
+		out.dragToggle = {};
+		await p.click('#omniq-drag');
+		await p.waitForTimeout(2400); // let the flashFoot message settle to the persistent hint
+		out.dragToggle.offState = await p.evaluate(() => ({
+			dragOff: window.__omniq.state().dragOff,
+			btnLabel: document.getElementById('omniq-drag').textContent,
+			btnClass: document.getElementById('omniq-drag').classList.contains('omniq-dragoff'),
+			foot: document.getElementById('omniq-hint').textContent
+		}));
+		// manual long-press drag while OFF — mid-press the window must show NO
+		// droptarget highlight and the page NO selectoff (the interference the
+		// toggle exists for), and the drop must NOT register
+		const w5 = await p.locator('#omniq-win').boundingBox();
+		const b5 = await p.locator('#btn-nav').boundingBox();
+		await p.mouse.move(b5.x + b5.width / 2, b5.y + b5.height / 2);
+		await p.mouse.down();
+		await p.waitForTimeout(600); // past LONG_PRESS_MS — with registration OFF nothing arms
+		out.dragToggle.midPressInert = await p.evaluate(() => ({
+			droptarget: document.getElementById('omniq-win').classList.contains('omniq-droptarget'),
+			selectoff: document.documentElement.classList.contains('omniq-selectoff')
+		}));
+		await p.mouse.move(w5.x + w5.width / 2, w5.y + w5.height / 2, { steps: 8 });
+		await p.mouse.up();
+		await p.waitForTimeout(80);
+		out.dragToggle.slotsAfterOffDrag = await p.evaluate(() => window.__omniq.state().slots);
+		// normal quick clicks still fire handlers while registration is off
+		await p.evaluate(() => { window.__order.length = 0; });
+		await p.click('#btn-nav');
+		out.dragToggle.normalClickOff = await p.evaluate(() => window.__order.slice());
+		// the tick keeps working while registration is off (the queued MISSIONS
+		// item from phase 10 is still there)
+		await p.evaluate(() => { window.__order.length = 0; });
+		await p.evaluate(() => window.__omniq.tick());
+		await p.waitForTimeout(350);
+		out.dragToggle.tickOrderOff = await p.evaluate(() => window.__order.slice());
+		// the off state persists across reload
+		await p.reload();
+		await p.waitForSelector('#omniq-win', { timeout: 5000 });
+		await p.waitForTimeout(200);
+		out.dragToggle.persisted = await p.evaluate(() => ({
+			dragOff: window.__omniq.state().dragOff,
+			btnLabel: document.getElementById('omniq-drag').textContent,
+			queueSurvived: window.__omniq.state().slots
+		}));
+		// back ON: label/class/foot restored, and drags register again
+		await p.click('#omniq-drag');
+		await p.waitForTimeout(2400); // flashFoot settles
+		const w6 = await p.locator('#omniq-win').boundingBox();
+		await longPressDrag(p, '#btn-collect', w6.x + w6.width / 2, w6.y + w6.height / 2);
+		await p.waitForTimeout(600); // drop probe settles
+		out.dragToggle.onAgain = await p.evaluate(() => ({
+			dragOff: window.__omniq.state().dragOff,
+			btnLabel: document.getElementById('omniq-drag').textContent,
+			btnClass: document.getElementById('omniq-drag').classList.contains('omniq-dragoff'),
+			foot: document.getElementById('omniq-hint').textContent,
+			rows: Array.from(document.querySelectorAll('#omniq-slots .omniq-slot.filled .omniq-name')).map(r => r.textContent)
+		}));
+
 		out.pageErrors = errs;
 	} finally {
 		await browser.close();

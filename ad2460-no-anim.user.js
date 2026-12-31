@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         AD2460 — Disable UI animations
 // @namespace    https://www.ad2460.com/
-// @version      2.10.0
-// @description  Kills every AD2460 UI animation (panels/slides/fades appear instantly) + adds the OMNI-QUEUE: a floating window with 10 slots — drag any interface button into it and the queued actions are replayed on your chosen interval (slider 0–10 min; 0 pauses), with a live countdown, descriptive slot labels, and automatic removal of items whose tick activation succeeded. Production/research/development/facility ORDER buttons re-pick their selected item automatically after a page refresh.
+// @version      2.11.0
+// @description  Kills every AD2460 UI animation (panels/slides/fades appear instantly) + adds the OMNI-QUEUE: a floating window with 10 slots — drag any interface button into it and the queued actions are replayed on your chosen interval (slider 0–10 min; 0 pauses), with a live countdown, descriptive slot labels, and automatic removal of items whose tick activation succeeded. Production/research/development/facility ORDER buttons re-pick their selected item automatically after a page refresh. A header toggle disables drag registration when the game's own drags (fleet ship dragging) conflict with it.
 // @author       a3dess
 // @match        https://www.ad2460.com/*
 // @match        https://ad2460.com/*
@@ -93,12 +93,24 @@
  *   v2.9.2 payload field `ship` migrates to `name` on load; lastItems now
  *   reports `repickName`. Items queued before 2.10.0 in the non-production
  *   panels carry no capture — re-add them once.
+ *
+ * v2.11.0 — drag-registration toggle.
+ *
+ *   The queue's long-press capture is a document-level pointerdown listener:
+ *   it can interfere with the game's OWN drags (e.g. dragging ships in the
+ *   fleet interface — the capture disables text selection page-wide,
+ *   preventDefaults the pointer moves and suppresses the trailing click). The
+ *   header's first button ("drag on" / "drag off", amber when off) turns the
+ *   registration off entirely: onDown stops arming, any press/drag in flight
+ *   is cancelled, and the native dragstart/selectstart/click handlers go
+ *   inert. The queue itself (tick, replay, persistence) keeps running; the
+ *   state persists in localStorage.
  */
 
 (function () {
 	'use strict';
 
-	var VERSION = '2.10.0';
+	var VERSION = '2.11.0';
 
 	/* ---------- 0. target window + load diagnostics ---------- */
 
@@ -565,7 +577,10 @@
  * the resolution prefers a candidate from the SAME panel context, so
  * identically-named buttons in different panels can't be confused. Queue
  * contents, window position, lock state and the tick interval persist in
- * localStorage.
+ * localStorage. A header button toggles drag registration off (v2.11.0,
+ * "drag on"/"drag off", amber when off) — for when the game's own drags
+ * (fleet ship dragging) conflict with the long-press capture; the queue's
+ * tick and replay keep running while it is off.
  *
  * Slot labels carry the button's SERVER CALL when it can be discovered. Every
  * game server call funnels through the global `api` client (get/post/put/del
@@ -655,6 +670,7 @@
 		var slots = [];       // {name, label, call, noCall, fp:{tag,id,cls0,text}, el:(live ref, memory only)}
 		var locked = false;
 		var minimized = false; // collapsed to the top (header) row; the tick keeps running
+		var dragOff = false;   // v2.11.0: long-press drag registration disabled (header toggle)
 		var pos = null;       // {x,y} in css px; null = default CSS position (right side)
 		var lastTickAt = 0;
 		var lastCounts = { ok: 0, miss: 0, err: 0 };
@@ -668,7 +684,7 @@
 		var feedbackLog = [];   // {t, ok} — .new_feedback_container additions (capped ring)
 		var hasTiming = false;  // Resource Timing available -> outcome detection on
 
-		var win = null, slotsHost = null, footHint = null, footLast = null, lockBtn = null, minBtn = null, tip = null;
+		var win = null, slotsHost = null, footHint = null, footLast = null, lockBtn = null, minBtn = null, dragBtn = null, tip = null;
 		var tickSlider = null, tickVal = null;
 
 		function loadState() {
@@ -698,6 +714,7 @@
 				}
 				if (s && typeof s.locked === 'boolean') { locked = s.locked; }
 				if (s && typeof s.minimized === 'boolean') { minimized = s.minimized; }
+				if (s && typeof s.dragOff === 'boolean') { dragOff = s.dragOff; }
 				if (s && typeof s.tickMin === 'number' && s.tickMin >= 0 && s.tickMin <= 10) { tickMin = Math.round(s.tickMin); }
 				if (s && s.pos && typeof s.pos.x === 'number' && typeof s.pos.y === 'number') { pos = { x: s.pos.x, y: s.pos.y }; }
 			} catch (e) { /* corrupted store -> fresh start */ }
@@ -708,6 +725,7 @@
 					slots: slots.map(function (it) { return { name: it.name, label: it.label || null, context: it.context || null, fp: it.fp, call: it.call || null, noCall: it.noCall || null, repPick: it.repPick || null }; }),
 					locked: locked,
 					minimized: minimized,
+					dragOff: dragOff,
 					tickMin: tickMin,
 					pos: pos
 				}));
@@ -1087,7 +1105,7 @@
 
 		/* ---------- styles (no animations — the nuke would zero them anyway) ---------- */
 		var CSS = [
-			'#omniq-win { position: fixed; z-index: 2147483000; right: 14px; top: 90px; width: 264px;',
+			'#omniq-win { position: fixed; z-index: 2147483000; right: 14px; top: 90px; width: 312px;',
 			'  background: rgba(8,12,16,0.93); border: 1px solid #2c3e50; border-radius: 6px;',
 			'  color: #c8d4dc; font: 12px/1.45 system-ui, "Segoe UI", sans-serif;',
 			'  box-shadow: 0 4px 18px rgba(0,0,0,0.45); }',
@@ -1105,6 +1123,10 @@
 			'#omniq-head button { background: #16222c; color: #9fb4c2; border: 1px solid #2c3e50; border-radius: 3px;',
 			'  font-size: 10px; padding: 2px 6px; cursor: pointer; font-family: inherit; }',
 			'#omniq-head button:hover { background: #1d2f3d; color: #dce8f0; }',
+			/* v2.11.0: drag-registration toggle — amber when OFF (registration
+			   disabled), so the state is legible at a glance. */
+			'#omniq-head button.omniq-dragoff { color: #a3863e; border-color: #57492c; }',
+			'#omniq-head button.omniq-dragoff:hover { background: #2c2718; color: #c9ae62; }',
 			'#omniq-slots { padding: 4px; display: flex; flex-direction: column; gap: 2px; }',
 			'.omniq-slot { display: flex; align-items: center; gap: 6px; min-height: 22px; padding: 2px 6px;',
 			'  border-radius: 3px; background: rgba(255,255,255,0.02); border: 1px solid transparent; }',
@@ -1205,7 +1227,9 @@
 
 		function updateFoot() {
 			if (!footHint) { return; }
-			footHint.textContent = 'hold a button ≈½s → drag here · ' + (tickMin > 0 ? 'ticks every ' + tickMin + 'm' : 'tick paused');
+			footHint.textContent = dragOff
+				? 'drag registration off · ' + (tickMin > 0 ? 'ticks every ' + tickMin + 'm' : 'tick paused')
+				: 'hold a button ≈½s → drag here · ' + (tickMin > 0 ? 'ticks every ' + tickMin + 'm' : 'tick paused');
 		}
 
 		/* ---------- tick interval (v2.9.0) ----------
@@ -1336,6 +1360,11 @@
 			minBtn = document.createElement('button');
 			minBtn.id = 'omniq-min';
 			minBtn.type = 'button';
+			// v2.11.0: drag-registration toggle — first button in the header
+			dragBtn = document.createElement('button');
+			dragBtn.id = 'omniq-drag';
+			dragBtn.type = 'button';
+			hd.appendChild(dragBtn);
 			hd.appendChild(clearBtn);
 			hd.appendChild(lockBtn);
 			hd.appendChild(minBtn);
@@ -1387,6 +1416,7 @@
 			}
 
 			hd.addEventListener('pointerdown', onHeadDown);
+			dragBtn.addEventListener('click', function (ev) { ev.stopPropagation(); toggleDrag(); });
 			clearBtn.addEventListener('click', function (ev) { ev.stopPropagation(); clearAll(); });
 			lockBtn.addEventListener('click', function (ev) { ev.stopPropagation(); toggleLock(); });
 			minBtn.addEventListener('click', function (ev) { ev.stopPropagation(); toggleMinimize(); });
@@ -1428,6 +1458,33 @@
 			minimized = !minimized;
 			updateMinBtn();
 			saveState();
+		}
+		/* v2.11.0: drag-registration toggle. The queue's long-press capture is a
+		   document-level pointerdown listener: it can interfere with the game's
+		   OWN drags (e.g. dragging ships in the fleet interface — the capture
+		   adds omniq-selectoff, preventDefaults the moves and suppresses the
+		   trailing click). This button turns the registration off entirely:
+		   onDown stops arming, any press/drag in flight is cancelled, and the
+		   native dragstart/selectstart/click handlers go inert (they only act
+		   on press/drag). The queue itself (tick, replay, persistence) keeps
+		   running. State persists in localStorage. */
+		function toggleDrag() {
+			dragOff = !dragOff;
+			if (dragOff) { onCancel(); }
+			updateDragBtn();
+			updateFoot();
+			saveState();
+			flashFoot(dragOff
+				? 'drag registration off — drags belong to the game now'
+				: 'drag registration on — hold a button ≈½s and drag it here', 2200);
+		}
+		function updateDragBtn() {
+			if (!dragBtn) { return; }
+			dragBtn.textContent = dragOff ? 'drag off' : 'drag on';
+			dragBtn.title = dragOff
+				? 'Queue drag registration is OFF — long-press drags are left to the game (fleet ship dragging unaffected). Click to turn it back on.'
+				: 'Queue drag registration is ON — hold a button ≈½s and drag it onto the window to queue it. Click to turn it off (e.g. while using the fleet interface).';
+			dragBtn.classList.toggle('omniq-dragoff', dragOff);
 		}
 		function addItem(el, fp, name) {
 			if (slots.length >= SLOT_COUNT) {
@@ -1648,6 +1705,7 @@
 		}
 
 		function onDown(ev) {
+			if (dragOff) { return; } // v2.11.0: registration disabled — the pointer belongs to the game
 			if (drag || press) { return; }
 			if (ev.pointerType === 'mouse' && ev.button !== 0) { return; }
 			var el = interactiveAncestor(ev.target);
@@ -2016,6 +2074,7 @@
 					names: slots.map(function (it) { return it.name; }),
 					locked: locked,
 					minimized: minimized,
+					dragOff: dragOff,
 					lastTick: lastTickAt || null,
 					nextTickIn: nextTickAt ? Math.max(0, Math.ceil((nextTickAt - Date.now()) / 1000)) : null,
 					tickMs: tickIntervalMs(),
@@ -2064,6 +2123,7 @@
 			applyPos();
 			updateLockBtn();
 			updateMinBtn();
+			updateDragBtn();
 			updateFoot();
 			rescheduleTick(); // arm the timer (or stay paused) from the loaded interval
 			setInterval(tickClock, 1000);

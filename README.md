@@ -92,6 +92,16 @@ A floating 10-slot action queue, for putting recurring UI actions on a timer:
   the isolated content-script world (Firefox + Violentmonkey under the site's
   CSP) the probe can't reach the game's `api` — labels fall back to the
   location description there.
+- **Drag-registration toggle (v2.11.0):** the header's first button —
+  `drag on` / `drag off`, amber when off — disables the long-press capture
+  entirely. The capture is a document-level pointerdown listener, so it can
+  interfere with the game's **own** drags (e.g. dragging ships in the fleet
+  interface: the capture disabled text selection page-wide, preventDefaulted
+  the pointer moves and suppressed the trailing click). While it is off,
+  `onDown` stops arming, any press/drag in flight is cancelled, and the
+  native dragstart/selectstart/click handlers go inert — the queue's tick,
+  replay and persistence keep running, and normal clicks are untouched. The
+  state persists across reloads; `state().dragOff` exposes it.
 - **Tick:** the queue walks slots 1→10 on every tick and clicks each registered
   element — which executes whatever that button does, a navigation switch or
   its server call (the game's handlers funnel into `api.get/post/put/del`).
@@ -181,7 +191,7 @@ not completed).
 ## Repo layout
 
 ```
-ad2460-no-anim.user.js   the userscript (v2.10.0) — install this
+ad2460-no-anim.user.js   the userscript (v2.11.0) — install this
 docs/animation-system.md how the game animates + the full fix history
 test/                    six headless-Chromium harnesses + probes
   └── README.md          what each harness proves, how to run them
