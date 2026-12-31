@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         AD2460 — Disable UI animations
 // @namespace    https://www.ad2460.com/
-// @version      2.6.0
-// @description  Kills every AD2460 UI animation (panels/slides/fades appear instantly) + adds the OMNI-QUEUE: a floating window with 10 slots — drag any interface button into it and the queued actions are replayed once per minute, with a live countdown and descriptive slot labels (the button's real server call, or its location on the page).
+// @version      2.7.0
+// @description  Kills every AD2460 UI animation (panels/slides/fades appear instantly) + adds the OMNI-QUEUE: a floating window with 10 slots — drag any interface button into it and the queued actions are replayed once per minute, with a live countdown and descriptive slot labels (the button's real server call, the item it acts on, or its location on the page).
 // @author       a3dess
 // @match        https://www.ad2460.com/*
 // @match        https://ad2460.com/*
@@ -55,7 +55,7 @@
 (function () {
 	'use strict';
 
-	var VERSION = '2.6.0';
+	var VERSION = '2.7.0';
 
 	/* ---------- 0. target window + load diagnostics ---------- */
 
@@ -516,13 +516,17 @@
  *
  * When there is no capturable call (navigation buttons, dialog-gated actions,
  * or no page-world access at all — Firefox + Violentmonkey under the site's
- * CSP), the slot instead gets a DESCRIPTIVE LOCATION LABEL: the button's own
- * text with its page context ("section › panel › button"), built from generic
- * DOM heuristics (identifying containers by tag/id/class, nearest heading)
- * that work from either world. The tooltip is a custom div (#omniq-tip) —
+ * CSP), the slot instead gets a DESCRIPTIVE LABEL built from what the button
+ * acts on: the item named by a nearby panel ("Development Station Level 2 ›
+ * UPGRADE" — the game puts item names in id/class="*name*" elements beside
+ * their action buttons), else the button's page context ("section › panel ›
+ * button") from generic DOM heuristics. Both routes work from either
+ * injection world. The tooltip is a custom div (#omniq-tip) —
  * never a native title= attribute, which can stick on screen when its anchor
- * is re-rendered away — and shows button + location + the captured call when
+ * is re-rendered away — and shows button + context + the captured call when
  * there is one. Internal reasons for a missing call are never displayed.
+ * Dragging has no ghost/tooltip pill: the window highlight is the feedback
+ * (an earlier ghost pill could survive the drop and stick on screen).
  *
  * Limitations (by design, for now):
  *  - buttons inside same-page iframes are not reachable (no cross-frame drag);
@@ -736,6 +740,54 @@
 			return parts.length ? parts.join(' › ') : null;
 		}
 
+		/* ---------- item context: WHAT the button acts on ----------
+		 * The game's action buttons are terse ("UPGRADE", "N/A", "ORDER"); the
+		 * item they act on is named by a nearby panel element — e.g.
+		 * "Development Station Level 2" (#facility_selected_item_stat_facility-
+		 * name) sits beside the development/research cost buttons (#devcost /
+		 * #rescost). Generic rule: the closest VISIBLE element whose id/class
+		 * contains "name", within ~12 DOM hops, with meaningful text (not the
+		 * button itself, its ancestors/descendants, "N/A"-style placeholders,
+		 * or the button's own label) wins. Used before the generic location
+		 * description so labels read "Development Station Level 2 › UPGRADE".
+		 */
+		var ITEM_NAME_SEL = '[id*="name" i],[class*="name" i]';
+		var MEANINGLESS_TEXT = /^(n\/a|na|completed|done|—|--?|\d+|…)$/i;
+
+		function domDistance(a, b) {
+			var ca = [], cb = [], x;
+			x = a; while (x && x !== document.body) { ca.unshift(x); x = x.parentElement; }
+			x = b; while (x && x !== document.body) { cb.unshift(x); x = x.parentElement; }
+			var k = 0;
+			while (k < ca.length && k < cb.length && ca[k] === cb[k]) { k++; }
+			return (ca.length - k) + (cb.length - k);
+		}
+
+		function itemNameNear(el) {
+			var label = normText(el.textContent || '');
+			var best = null, bestDist = 13; // strictly closer than the cap
+			var n = el.parentElement, depth = 0;
+			while (n && n !== document.body && n !== document.documentElement && depth < 12) {
+				var cands;
+				try { cands = n.querySelectorAll(ITEM_NAME_SEL); } catch (e) { cands = []; }
+				for (var i = 0; i < cands.length; i++) {
+					var c = cands[i];
+					if (c === el || el.contains(c) || c.contains(el)) { continue; }
+					if (inOmniq(c)) { continue; }
+					if (!(c.offsetWidth || c.offsetHeight || c.getClientRects().length)) { continue; } // hidden panel
+					var t = normText(c.textContent || '');
+					if (t.length < 3 || t.length > 60) { continue; }
+					if (MEANINGLESS_TEXT.test(t)) { continue; }
+					if (label && t.toLowerCase() === label.toLowerCase()) { continue; }
+					var d = domDistance(el, c);
+					if (d < bestDist) { bestDist = d; best = t; }
+				}
+				n = n.parentElement;
+				depth++;
+			}
+			return best;
+		}
+
 		function buildDropLabel(label, context) {
 			if (context && label) {
 				var combined = context + ' › ' + label;
@@ -779,10 +831,6 @@
 			'#omniq-win.omniq-droptarget { border-color: #4f86ad; }',
 			'#omniq-win.omniq-over { border-color: #6fae6f; box-shadow: 0 0 0 2px rgba(111,174,111,0.4), 0 4px 18px rgba(0,0,0,0.45); }',
 			'#omniq-win.omniq-full { border-color: #ae6f6f; }',
-			'#omniq-ghost { position: fixed; z-index: 2147483001; pointer-events: none; max-width: 220px;',
-			'  overflow: hidden; white-space: nowrap; text-overflow: ellipsis;',
-			'  background: #1d3448; color: #dcecf8; border: 1px solid #4f86ad; border-radius: 4px;',
-			'  padding: 3px 8px; font: 11px system-ui, sans-serif; }',
 			'#omniq-tip { position: fixed; z-index: 2147483002; display: none; pointer-events: none;',
 			'  max-width: 300px; background: #101c26; color: #c8dce8; border: 1px solid #3a5568;',
 			'  border-radius: 4px; padding: 4px 8px; font: 11px/1.4 system-ui, sans-serif;',
@@ -800,7 +848,7 @@
 		var tipSuppressUntil = 0; // after a drop, keep the tooltip away until the probe render settles
 		function showTip(text, rect) {
 			if (!tip || !text || !rect) { return; }
-			// never during a ghost drag, and not in the 700 ms after a drop —
+			// never during an active drag, and not in the 700 ms after a drop —
 			// the item is added, the tooltip stays away
 			if (drag || Date.now() < tipSuppressUntil) { return; }
 			tip.textContent = text;
@@ -1000,10 +1048,11 @@
 				return;
 			}
 			// FIFO: always append to the next free slot, wherever it was dropped.
-			// The provisional label is already descriptive: the button's own text
-			// with its location context ("section › panel › button"); a captured
-			// server call replaces it when the probe finds one.
-			var context = describeLocation(el);
+			// The provisional label is descriptive: the item the button acts on
+			// ("Development Station Level 2 › UPGRADE") when a name panel is
+			// near, else the button's location context, else the button text;
+			// a captured server call replaces it when the probe finds one.
+			var context = itemNameNear(el) || describeLocation(el);
 			var item = {
 				name: buildDropLabel(name, context),
 				label: name || '(unnamed button)',
@@ -1137,7 +1186,7 @@
 		 * label or tooltip — the user asked for no warnings on display. */
 		function slotTooltip(it) {
 			var t = 'button: ' + (it.label || it.name);
-			if (it.context) { t += ' · at: ' + it.context; }
+			if (it.context) { t += ' · ' + it.context; }
 			if (it.call) {
 				t += ' · ' + it.call.method + ' ' + wirePath(it.call.path) +
 					(it.call.body ? ' · body ' + it.call.body : '') + ' · via ' + it.call.via;
@@ -1178,7 +1227,7 @@
 
 		/* ---------- long-press drag: any interface button -> queue ---------- */
 		var press = null;    // {startX,startY,lastX,lastY,el,timer}
-		var drag = null;     // {el,fp,name,ghost}
+		var drag = null;     // {el,fp,name,prevTitle,hadTitle}
 		var dragOver = false;
 		var justDragged = 0;
 		var probing = false;   // a drop-time server-call probe is running
@@ -1237,8 +1286,6 @@
 			}
 			if (!drag) { return; }
 			ev.preventDefault();
-			drag.ghost.style.left = (ev.clientX + 12) + 'px';
-			drag.ghost.style.top = (ev.clientY + 12) + 'px';
 			var over = isOverWindow(ev.clientX, ev.clientY);
 			if (over !== dragOver) {
 				dragOver = over;
@@ -1247,7 +1294,9 @@
 		}
 
 		function endDragVisuals() {
-			if (drag && drag.ghost && drag.ghost.parentNode) { drag.ghost.parentNode.removeChild(drag.ghost); }
+			// pure class cleanup — no ghost element exists anymore (2.7.0), so
+			// this can no longer depend on the `drag` global (which onUp nulls
+			// before calling this — that ordering once stranded the ghost pill).
 			if (win) { win.classList.remove('omniq-over'); win.classList.remove('omniq-droptarget'); }
 			document.documentElement.classList.remove('omniq-selectoff');
 			dragOver = false;
@@ -1278,12 +1327,12 @@
 		function startDrag(el, x, y) {
 			var name = labelFor(el);
 			var fp = fpFor(el);
-			var ghost = document.createElement('div');
-			ghost.id = 'omniq-ghost';
-			ghost.textContent = name || '(button)';
-			ghost.style.left = (x + 12) + 'px';
-			ghost.style.top = (y + 12) + 'px';
-			(document.body || document.documentElement).appendChild(ghost);
+			// no drag ghost/tooltip: the window highlight (droptarget/over) is
+			// the feedback. (An earlier version's ghost pill could survive the
+			// drop and stick on screen — removed entirely in 2.7.0; clean up any
+			// orphan left by an older version in this page load.)
+			var orphan = document.getElementById('omniq-ghost');
+			if (orphan && orphan.parentNode) { orphan.parentNode.removeChild(orphan); }
 			press = null;
 			// blank the source button's NATIVE title tooltip for the duration of
 			// drag+probe: the probe's click can re-render (and destroy) the
@@ -1294,7 +1343,7 @@
 				prevTitle = el.getAttribute('title');
 				if (prevTitle !== null) { hadTitle = true; el.removeAttribute('title'); }
 			} catch (e) {}
-			drag = { el: el, fp: fp, name: name, ghost: ghost, prevTitle: prevTitle, hadTitle: hadTitle };
+			drag = { el: el, fp: fp, name: name, prevTitle: prevTitle, hadTitle: hadTitle };
 			if (win) { win.classList.add('omniq-droptarget'); }
 			document.documentElement.classList.add('omniq-selectoff');
 		}

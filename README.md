@@ -52,7 +52,9 @@ load, and `window.__noAnimDiag()` can be called anytime. Key fields:
 A floating 10-slot action queue, for putting recurring UI actions on a timer:
 
 - **Add:** hold any interface button in the game for ~½ s and drag it onto the
-  window (a ghost pill follows the cursor; the window highlights). Items are
+  window (the window highlights as drop feedback — there is no drag ghost or
+  tooltip pill; an earlier version's ghost pill could survive the drop and
+  stick on screen, so it was removed). Items are
   FIFO — they always land in the next free slot, no matter where you drop them.
   `<button>`, `<a>`, `[role=button]` and `cursor:pointer` elements are all
   pickable.
@@ -64,17 +66,25 @@ A floating 10-slot action queue, for putting recurring UI actions on a timer:
     promise (the handler's callbacks never run on probe data and nothing
     reaches the network), and restores the client after 400 ms. Buttons whose
     inline `onclick` attribute exposes an api call are read statically instead.
+  - else the **item it acts on**, when a name panel is near — the game names
+    items in `id`/`class` containing "name" (e.g.
+    `#facility_selected_item_stat_facilityname` = "Development Station Level 2")
+    right beside their terse action buttons ("UPGRADE", "N/A", "ORDER"), so
+    the label reads `Development Station Level 2 › UPGRADE`. Closest visible,
+    meaningful candidate within ~12 DOM hops wins; placeholders ("N/A",
+    "Completed") and the button's own text are filtered out.
   - else a **location description** built from the DOM — "section › panel ›
     button", e.g. `homeworld › speed up › COLLECT` — from generic heuristics
     (identifying containers by tag/id/class, nearest heading), so it works even
     when no call can be captured.
   The hover tooltip is a **custom div** (`#omniq-tip`) — never a native
   `title=` attribute, whose anchor can be destroyed by the probe's re-render
-  and then stick on screen until page refresh. It shows button + location +
-  the captured call when there is one; internal reasons for a missing call are
-  never displayed (no warning strings on labels or tooltips). The tooltip is
-  hidden the moment an item is added (and for 700 ms after, covering the probe
-  render), on mouseleave, and on every slot re-render — it cannot stick.
+  and then stick on screen until page refresh. It shows button + item/location
+  context + the captured call when there is one; internal reasons for a missing
+  call are never displayed (no warning strings on labels or tooltips). The
+  tooltip is hidden the moment an item is added (and for 700 ms after,
+  covering the probe render), on mouseleave, and on every slot re-render — it
+  cannot stick.
   The source button's own native `title` is blanked for the drag+probe and
   restored afterwards.
   Caveats: the drop probe runs the handler's synchronous pre-call steps (a

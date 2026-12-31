@@ -30,6 +30,23 @@ const PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>omniq fixt
     <button id="btn-ctx-empty" class="fakebtn"></button>
   </div>
 </div>
+<div id="build_panel_wrap" style="display:flex;gap:12px;margin:10px;padding:8px;border:1px dashed #345">
+  <div id="facility_sidepanel">
+    <div id="facility_selected_item_stat_facilityname">Development Station Level 2</div>
+    <div id="facility_selected_item_stat_facilitydescription">Production bonus description text</div>
+  </div>
+  <div id="devcost" style="cursor:pointer">
+    <div class="costbutton" style="cursor:pointer"><span class="buttontext">UPGRADE</span></div>
+    <div class="disablebutton" style="cursor:pointer"><span class="buttontext">N/A</span></div>
+  </div>
+  <div id="rescost" style="cursor:pointer">
+    <div class="costbutton" style="cursor:pointer"><span class="buttontext">RESEARCH</span></div>
+    <div class="disablebutton" style="cursor:pointer"><span class="buttontext">N/A</span></div>
+  </div>
+  <div id="prodcost" style="cursor:pointer">
+    <div class="costbutton" style="cursor:pointer"><span class="buttontext" id="prod-btn-text">ORDER</span></div>
+  </div>
+</div>
 <script>
   window.__counters = {};
   window.__order = [];
@@ -55,6 +72,13 @@ const PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>omniq fixt
   document.getElementById('btn-attr').onclick = function () { window.__dialogOpened = (window.__dialogOpened || 0) + 1; };
   document.getElementById('btn-navonly').onclick = function () { window.__fire('NAV ONLY'); };
   document.getElementById('btn-titled').onclick = function () { window.__fire('TITLED'); };
+  // game-like action buttons: onclick set as PROPERTY (not attribute), terse
+  // labels; the item they act on is named by the side panel beside them
+  document.querySelector('#devcost .costbutton').onclick = function () { window.__fire('DEV UPGRADE'); };
+  document.querySelector('#devcost .disablebutton').onclick = function () { window.__fire('DEV NA'); };
+  document.querySelector('#rescost .costbutton').onclick = function () { window.__fire('RES RESEARCH'); };
+  document.querySelector('#rescost .disablebutton').onclick = function () { window.__fire('RES NA'); };
+  document.querySelector('#prodcost .costbutton').onclick = function () { window.__fire('PROD ORDER'); };
   document.getElementById('btn-ctx').onclick = function () { window.__fire('CTX'); };
   document.getElementById('btn-ctx-empty').onclick = function () { window.__fire('CTX EMPTY'); };
 </script>
@@ -246,7 +270,34 @@ async function slotRows(p) {
 		out.warningFree.tipHits = allTips.filter(t => t && BAD_WARN.test(t));
 		out.warningFree.clean = out.warningFree.domHits.length === 0 && out.warningFree.tipHits.length === 0;
 
-		// 8d) tooltip behaviour (the stuck-tooltip regression): the custom tip
+		// 8d) item-context labels: terse action buttons ("UPGRADE", "N/A",
+		//     "ORDER") get the item named by the nearby panel ("Development
+		//     Station Level 2"). Also 2.7.0: no ghost pill is spawned during
+		//     the drag at all — the window highlight is the feedback.
+		await p.click('#omniq-clear');
+		await p.waitForTimeout(60);
+		await dragAndWait('#devcost .costbutton .buttontext');
+		await dragAndWait('#devcost .disablebutton .buttontext');
+		await dragAndWait('#rescost .costbutton .buttontext');
+		out.itemLabels = await p.evaluate(() => Array.from(document.querySelectorAll('#omniq-slots .omniq-slot.filled .omniq-name')).map(n => n.textContent));
+		// inline drag: ghost must not exist mid-drag or after the drop
+		const bG = await p.locator('#prod-btn-text').boundingBox();
+		await p.mouse.move(bG.x + bG.width / 2, bG.y + bG.height / 2);
+		await p.mouse.down();
+		await p.waitForTimeout(600); // long-press fired -> drag active
+		out.ghostCheck = await p.evaluate(() => ({
+			ghostDuringDrag: !!document.getElementById('omniq-ghost'),
+			droptarget: document.getElementById('omniq-win').classList.contains('omniq-droptarget')
+		}));
+		const wG = await p.locator('#omniq-win').boundingBox();
+		await p.mouse.move(wG.x + wG.width / 2, wG.y + wG.height / 2, { steps: 5 });
+		out.ghostCheck.overWindow = await p.evaluate(() => document.getElementById('omniq-win').classList.contains('omniq-over'));
+		await p.mouse.up();
+		await p.waitForTimeout(120);
+		out.ghostCheck.ghostAfterDrop = await p.evaluate(() => !!document.getElementById('omniq-ghost'));
+		out.ghostCheck.filledAfter = (await slotRows(p)).filter(r => r.filled).length;
+
+		// 8e) tooltip behaviour (the stuck-tooltip regression): the custom tip
 		//     shows on hover, hides on leave, and is force-hidden by every
 		//     renderSlots() — a native title= whose anchor was destroyed by the
 		//     probe's re-render used to stick on screen until refresh. Also:
