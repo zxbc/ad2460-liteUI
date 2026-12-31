@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         AD2460 — Disable UI animations
 // @namespace    https://www.ad2460.com/
-// @version      2.7.0
-// @description  Kills every AD2460 UI animation (panels/slides/fades appear instantly) + adds the OMNI-QUEUE: a floating window with 10 slots — drag any interface button into it and the queued actions are replayed once per minute, with a live countdown and descriptive slot labels (the button's real server call, the item it acts on, or its location on the page).
+// @version      2.8.0
+// @description  Kills every AD2460 UI animation (panels/slides/fades appear instantly) + adds the OMNI-QUEUE: a floating window with 10 slots — drag any interface button into it and the queued actions are replayed once per minute, with a live countdown, descriptive slot labels, and automatic removal of items whose tick activation succeeded (detected via resource timing + the game's own error boxes).
 // @author       a3dess
 // @match        https://www.ad2460.com/*
 // @match        https://ad2460.com/*
@@ -55,7 +55,7 @@
 (function () {
 	'use strict';
 
-	var VERSION = '2.7.0';
+	var VERSION = '2.8.0';
 
 	/* ---------- 0. target window + load diagnostics ---------- */
 
@@ -496,8 +496,9 @@
  * registered element, which executes whatever the button does — a navigation
  * switch or its server call (the game's buttons carry .onclick / onclick=
  * handlers that funnel into api.get/post/put/del). Attempts are made without
- * discrimination: found elements are clicked, missing ones are marked and
- * left in place for the user to remove (× per slot, or "clear all").
+ * discrimination: found elements are clicked, missing ones are marked; items
+ * whose tick activation SUCCEEDED are removed automatically (v2.8.0), the
+ * rest stay in place for the user to remove (× per slot, or "clear all").
  *
  * Works from either injection world (page or isolated content-script): it is
  * pure shared-DOM code. Element identity survives re-renders via a
@@ -528,13 +529,34 @@
  * Dragging has no ghost/tooltip pill: the window highlight is the feedback
  * (an earlier ghost pill could survive the drop and stick on screen).
  *
+ * Tick outcomes are DETECTED (v2.8.0), from signals readable in either
+ * injection world: Resource Timing entries for the requests the tick made
+ * (every game call is fetch('/api'+path); responseStatus 2xx = success,
+ * non-2xx/network-error = failure) plus the game's own error boxes
+ * (`.new_feedback_container` without the `.ok` class, watched with a
+ * MutationObserver). Attribution windows are tiled per click — step i owns
+ * [t_i, t_{i+1}) — so the game's background polling (poll.js, ~15 API tasks)
+ * cannot easily steal another item's success. After the tick the queue
+ * classifies every clicked item ~1.3 s later: success → green flash, then
+ * the item is REMOVED from the queue; failure (non-2xx, or an error box with
+ * no server call — the action reported a failure itself) → red flash, item
+ * stays; no call and no error (navigation, dialog-gated) → amber flash,
+ * item stays. Without Resource Timing the tick falls back to the old
+ * keep-everything behaviour.
+ *
  * Limitations (by design, for now):
  *  - buttons inside same-page iframes are not reachable (no cross-frame drag);
  *  - replay is el.click() — buttons that need a mousedown-first gesture or
  *    confirmation dialog will just open the dialog (attempted, not completed);
  *  - the drop probe runs the handler's synchronous pre-call steps (a confirm
  *    dialog may open); the intercepted call itself never reaches the network;
- *  - the 60s tick is fixed; manual tick via __omniq.tick() in the console.
+ *  - the 60s tick is fixed; manual tick via __omniq.tick() in the console;
+ *  - detection: a background poll call landing inside a 120 ms attribution
+ *    window can flip an otherwise-unknown item to "succeeded" (low
+ *    probability); a failure silenced by quiet:true is only visible on
+ *    browsers with responseStatus (Firefox 129+/Chrome 109+ — older browsers
+ *    fall back to the error-box signal);
+ *  - without Resource Timing there is no outcome detection (keep-everything).
  * ===================================================================== */
 (function omniQueue() {
 	'use strict';
@@ -548,6 +570,12 @@
 		var LONG_PRESS_MS = 450;
 		var MOVE_CANCEL_PX = 10;
 		var STORE_KEY = 'ad2460-liteUI.omniq.v1';
+		/* tick-outcome detection (v2.8.0) */
+		var CLASSIFY_DELAY_MS = 1300;  // wait for responses + error boxes to land
+		var ERRBOX_WINDOW_MS = 1500;  // error-box attribution window per step
+		var LAST_STEP_WIN_MS = 120;   // last step has no next mark: give it one stagger
+		var REMOVE_FLASH_MS = 700;    // green flash before a succeeded item is removed
+		var FEEDBACK_CAP = 50;        // feedback-log ring buffer size
 
 		/* the window we can script against (mirrors the main section's logic,
 		   so the page console can reach __omniq even in page-mode injection) */
@@ -567,9 +595,13 @@
 		var pos = null;       // {x,y} in css px; null = default CSS position (right side)
 		var lastTickAt = 0;
 		var lastCounts = { ok: 0, miss: 0, err: 0 };
+		var lastOutcomes = null; // {removed, failed, unknown} after the last classified tick
 		var ticking = false;
 		var nextTickAt = 0;      // ts of the next tick fire; the footer counts down to it
 		var tickTimer = null;
+		var tickRun = null;      // marks/results/items of the tick in flight (detection)
+		var feedbackLog = [];   // {t, ok} — .new_feedback_container additions (capped ring)
+		var hasTiming = false;  // Resource Timing available -> outcome detection on
 
 		var win = null, slotsHost = null, footHint = null, footLast = null, lockBtn = null, minBtn = null, tip = null;
 
@@ -1022,6 +1054,17 @@
 			renderSlots();
 			saveState();
 		}
+		/* removal by REFERENCE — used by tick-outcome detection, which holds
+		   the item objects from tick time. Returns false if the item already
+		   left the queue (user removed it, or it was re-added elsewhere). */
+		function removeItemRef(item) {
+			var i = slots.indexOf(item);
+			if (i === -1) { return false; }
+			slots.splice(i, 1);
+			renderSlots();
+			saveState();
+			return true;
+		}
 		function clearAll() {
 			if (!slots.length) { return; }
 			slots = [];
@@ -1359,6 +1402,157 @@
 			return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
 		}
 
+		/* ---------- tick-outcome detection (v2.8.0) ----------
+		 * Did each clicked button actually DO something? Two signals are
+		 * readable from any injection world (unlike the page's api client):
+		 *
+		 *  1. RESOURCE TIMING — every game server call is fetch('/api'+path),
+		 *     so each one lands in performance.getEntriesByType('resource')
+		 *     with its startTime (request initiation) and — on Firefox 129+/
+		 *     Chrome 109+ — responseStatus. 2xx = the server accepted it;
+		 *     non-2xx or 0 (network error) = it failed.
+		 *  2. ERROR BOXES — the game reports failures with systemFeedback(),
+		 *     which appends a `.new_feedback_container` (WITH the `.ok` class
+		 *     only for successes). A MutationObserver logs every addition; an
+		 *     error box with NO server call in the step's window means the
+		 *     action reported a failure itself (e.g. a client-side check).
+		 *
+		 * Attribution: each tick step owns [t_i, t_{i+1}) — the marks are
+		 * taken right before each el.click(), so the handler's synchronous
+		 * fetch falls inside its own step's window; the last step gets one
+		 * stagger. Tiling keeps poll.js's background calls out of the windows
+		 * almost always (residual risk: one landing inside a 120 ms window
+		 * can flip an otherwise-unknown item to "succeeded" — low probability,
+		 * and only ever removes items that made no call of their own).
+		 *
+		 * The error-box window per step is wider (1.5 s — boxes appear after
+		 * the response), but boxes are ONLY decisive when the step made no
+		 * server call: with responseStatus available, a step's own non-2xx is
+		 * caught precisely, and a box that leaked in from a neighbouring step
+		 * is ignored (otherwise one failure would flag every following step).
+		 * Without responseStatus (old browser) the box is the failure signal.
+		 *
+		 * Classification runs ~1.3 s after the tick ends. Success → green
+		 * flash → removed after 700 ms (by reference, guarded against the
+		 * item having left the queue meanwhile). Failure → red flash, kept.
+		 * No call, no error → amber flash, kept (navigation / dialog-gated).
+		 * No Resource Timing at all → nothing is classified: old
+		 * keep-everything behaviour.
+		 */
+		function nowMs() {
+			try { if (performance && performance.now) { return performance.now(); } } catch (e) {}
+			return Date.now();
+		}
+
+		function startFeedbackObserver() {
+			if (!window.MutationObserver) { return; }
+			try {
+				var obs = new MutationObserver(function (muts) {
+					for (var i = 0; i < muts.length; i++) {
+						var added = muts[i].addedNodes;
+						for (var j = 0; j < added.length; j++) {
+							var n = added[j];
+							if (!n || n.nodeType !== 1 || inOmniq(n)) { continue; }
+							var box = null;
+							try {
+								if (n.classList && n.classList.contains('new_feedback_container')) { box = n; }
+								else if (n.querySelector) { box = n.querySelector('.new_feedback_container'); }
+							} catch (e) {}
+							if (box) {
+								var ok = false;
+								try { ok = !!(box.classList && box.classList.contains('ok')); } catch (e2) {}
+								feedbackLog.push({ t: nowMs(), ok: ok });
+								while (feedbackLog.length > FEEDBACK_CAP) { feedbackLog.shift(); }
+							}
+						}
+					}
+				});
+				obs.observe(document.body || document.documentElement, { childList: true, subtree: true });
+			} catch (e) { /* observer unavailable -> error-box signal off */ }
+		}
+
+		function errorBoxIn(t0, t1) {
+			for (var i = 0; i < feedbackLog.length; i++) {
+				var f = feedbackLog[i];
+				if (!f.ok && f.t >= t0 && f.t < t1) { return true; }
+			}
+			return false;
+		}
+
+		function classifyTick(run) {
+			if (!run || run.classified) { return; }
+			if (tickRun && tickRun !== run) { return; } // a newer tick superseded this one
+			run.classified = true;
+			if (!hasTiming) { return; } // blind: keep everything (old behaviour)
+
+			var entries = [];
+			try { entries = performance.getEntriesByType('resource') || []; } catch (e) { entries = []; }
+			var apiEntries = [];
+			var statusMode = false; // any /api/ entry with a numeric responseStatus?
+			for (var i = 0; i < entries.length; i++) {
+				var e = entries[i];
+				if (!e.name || e.name.indexOf('/api/') === -1) { continue; }
+				apiEntries.push(e);
+				if (typeof e.responseStatus === 'number') { statusMode = true; }
+			}
+
+			var summary = { removed: 0, failed: 0, unknown: 0 };
+			var toRemove = [];
+			for (var s = 0; s < run.items.length; s++) {
+				if (run.results[s] !== 'ok') { continue; } // miss/err: already marked, kept
+				var item = run.items[s];
+				var idx = slots.indexOf(item);
+				if (idx === -1) { continue; } // removed/re-added since the tick
+				var t0 = run.marks[s];
+				var t1 = (s + 1 < run.marks.length && typeof run.marks[s + 1] === 'number')
+					? run.marks[s + 1]
+					: t0 + LAST_STEP_WIN_MS;
+				var win = [];
+				for (var j = 0; j < apiEntries.length; j++) {
+					if (apiEntries[j].startTime >= t0 && apiEntries[j].startTime < t1) { win.push(apiEntries[j]); }
+				}
+				var box = errorBoxIn(t0, t0 + ERRBOX_WINDOW_MS);
+				var bad = false;
+				if (statusMode) {
+					for (var k = 0; k < win.length; k++) {
+						var rs = win[k].responseStatus;
+						if (typeof rs === 'number' && (rs === 0 || rs < 200 || rs >= 300)) { bad = true; }
+					}
+				}
+				if (bad) {
+					summary.failed++;
+					markRow(slotRow(idx), 'omniq-err');
+				} else if (win.length) {
+					if (!statusMode && box) {
+						// old browser, no responseStatus: the error box is the signal
+						summary.failed++;
+						markRow(slotRow(idx), 'omniq-err');
+					} else {
+						summary.removed++;
+						markRow(slotRow(idx), 'omniq-ok');
+						toRemove.push(item);
+					}
+				} else if (box) {
+					// no server call, but an error box landed in this step's window:
+					// the action reported a failure itself (client-side check)
+					summary.failed++;
+					markRow(slotRow(idx), 'omniq-err');
+				} else {
+					summary.unknown++;
+					markRow(slotRow(idx), 'omniq-miss');
+				}
+			}
+			lastOutcomes = summary;
+			if (summary.removed + summary.failed + summary.unknown > 0) {
+				flashFoot('tick: ' + summary.removed + ' removed · ' + summary.failed + ' failed · ' + summary.unknown + ' unknown', 4000);
+			}
+			if (toRemove.length) {
+				setTimeout(function () {
+					for (var r = 0; r < toRemove.length; r++) { removeItemRef(toRemove[r]); }
+				}, REMOVE_FLASH_MS);
+			}
+		}
+
 		/* ---------- the tick ---------- */
 		function slotRow(i) {
 			if (!slotsHost || !slotsHost.children) { return null; }
@@ -1375,18 +1569,30 @@
 				ticking = false;
 				tickClock();
 				if (manual) { flashFoot('tick now: ' + lastCounts.ok + ' fired · ' + lastCounts.miss + ' missed · ' + lastCounts.err + ' errored', 4000); }
+				if (hasTiming && tickRun) {
+					// classify once responses + error boxes have had time to land
+					var run = tickRun;
+					setTimeout(function () { classifyTick(run); }, CLASSIFY_DELAY_MS);
+				}
 				return;
 			}
 			var item = list[i];
 			var el = resolveFp(item.fp, item.el);
 			var row = slotRow(i);
+			if (tickRun) {
+				// mark BEFORE the click: the handler's fetch starts synchronously,
+				// and the next step's mark closes this step's attribution window
+				tickRun.marks[i] = nowMs();
+				tickRun.items[i] = item;
+			}
 			if (!el) {
 				lastCounts.miss++;
 				markRow(row, 'omniq-miss');
+				if (tickRun) { tickRun.results[i] = 'miss'; }
 			} else {
 				item.el = el;
-				try { el.click(); lastCounts.ok++; markRow(row, 'omniq-ok'); }
-				catch (e) { lastCounts.err++; markRow(row, 'omniq-err'); }
+				try { el.click(); lastCounts.ok++; markRow(row, 'omniq-ok'); if (tickRun) { tickRun.results[i] = 'ok'; } }
+				catch (e) { lastCounts.err++; markRow(row, 'omniq-err'); if (tickRun) { tickRun.results[i] = 'err'; } }
 			}
 			setTimeout(function () { tickStep(list, i + 1, manual); }, STAGGER_MS);
 		}
@@ -1399,6 +1605,11 @@
 			if (tickTimer) { clearTimeout(tickTimer); }
 			tickTimer = setTimeout(function () { tickAll(false); }, TICK_MS);
 			lastCounts = { ok: 0, miss: 0, err: 0 };
+			// fresh Resource-Timing slate: only THIS tick's requests are visible
+			// to the classifier (and the 250-entry buffer cannot fill up over a
+			// long session). The game never reads resource timing itself.
+			if (hasTiming) { try { performance.clearResourceTimings(); } catch (e) {} }
+			tickRun = { marks: [], results: [], items: [], manual: !!manual, classified: false };
 			tickStep(slots.slice(), 0, !!manual);
 		}
 
@@ -1414,7 +1625,9 @@
 					lastTick: lastTickAt || null,
 					nextTickIn: nextTickAt ? Math.max(0, Math.ceil((nextTickAt - Date.now()) / 1000)) : null,
 					tickMs: TICK_MS,
-					lastCounts: lastCounts
+					lastCounts: lastCounts,
+					lastOutcomes: lastOutcomes,
+					detection: hasTiming
 				};
 			}
 		};
@@ -1446,6 +1659,10 @@
 		/* ---------- init ---------- */
 		function init() {
 			loadState();
+			try {
+				hasTiming = !!(performance && typeof performance.getEntriesByType === 'function');
+			} catch (e) { hasTiming = false; }
+			startFeedbackObserver();
 			buildUI();
 			renderSlots();
 			applyPos();

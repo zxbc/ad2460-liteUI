@@ -11,7 +11,7 @@ omni-queue harness. All output JSON on stdout.
 | `run-ext-test.cjs` | Cross-world mechanism: a **real MV3 extension** (content script = isolated world) sees the page's WAAPI animation via `getAnimations()`, `finish()` jumps it to the end state, and the page-world `onfinish` fires | no |
 | `run-sweep-test.cjs` | The sweep path (the CSP/content-script scenario): animations created via the `Animation` constructor — which **bypasses** the userscript's `Element.prototype.animate` hook, so they genuinely run — are ended by `document.getAnimations()`+`finish()`; baseline poll and interaction burst both work; `animationsFinished` climbs | no |
 | `cascade-probe.cjs` | Empirical basis for the CSS-nuke choice: CSS `!important` overrides a running WAAPI animation; inline-style forcing does not | no |
-| `run-omniq-test.cjs` | OMNI-QUEUE: window renders 10 slots; normal quick clicks still fire handlers without registering; long-press drags of `<button>` / `[role=button]` / `cursor:pointer` divs register FIFO (drop aimed at slot 7 lands in slot 2); `×` removes and compacts; lock blocks header-drag, unlock allows it; tick replays slots 1→N in order via clicks; `clear all` empties; footer countdown decrements in real time and resets to 60 s on tick; queue + position persist across reload. **Labels:** drop-probe captures the button's server call (`POST /api/facilities/upgrade` + body) with the api client provably restored and zero probe calls reaching the network; inline-`onclick` attribute fallback; location-descriptive labels (`homeworld › speed up › COLLECT`) for call-less buttons. **Tooltips:** custom `#omniq-tip` div only (zero native `title` attrs on slot rows); hidden right after a drop, through the probe's re-render, and on mouseleave — cannot stick; no "why no call" warning strings anywhere visible; source button's native title blanked during drag+probe and restored after. **Item labels:** terse action buttons get the item named by the nearby panel (`Development Station Level 2 › UPGRADE` / `› N/A` / `› RESEARCH`); no ghost pill exists mid-drag or after drop (`ghostCheck`), window highlight is the feedback. **Minimize:** `–` collapses the window to just the header row (slots/footer hidden), `▢` restores; the state persists across reload | no |
+| `run-omniq-test.cjs` | OMNI-QUEUE: window renders 10 slots; normal quick clicks still fire handlers without registering; long-press drags of `<button>` / `[role=button]` / `cursor:pointer` divs register FIFO (drop aimed at slot 7 lands in slot 2); `×` removes and compacts; lock blocks header-drag, unlock allows it; tick replays slots 1→N in order via clicks; `clear all` empties; footer countdown decrements in real time and resets to 60 s on tick; queue + position persist across reload. **Labels:** drop-probe captures the button's server call (`POST /api/facilities/upgrade` + body) with the api client provably restored and zero probe calls reaching the network; inline-`onclick` attribute fallback; location-descriptive labels (`homeworld › speed up › COLLECT`) for call-less buttons. **Tooltips:** custom `#omniq-tip` div only (zero native `title` attrs on slot rows); hidden right after a drop, through the probe's re-render, and on mouseleave — cannot stick; no "why no call" warning strings anywhere visible; source button's native title blanked during drag+probe and restored after. **Item labels:** terse action buttons get the item named by the nearby panel (`Development Station Level 2 › UPGRADE` / `› N/A` / `› RESEARCH`); no ghost pill exists mid-drag or after drop (`ghostCheck`), window highlight is the feedback. **Minimize:** `–` collapses the window to just the header row (slots/footer hidden), `▢` restores; the state persists across reload. **Outcome detection (v2.8.0):** the fake api does real `/api/*` fetches (200, or 400 for `fail` paths) + a fake `.new_feedback_container` error box; a tick classifies every clicked item ~1.3 s later via tiled per-click Resource-Timing windows + the error-box observer — success (2xx) → auto-removed (`tickOutcomes` {removed:1,failed:0,unknown:1}: the API-backed item goes, the navigation item stays), client-side error box / HTTP 400 → kept red, no call + no error → kept amber; the 8f block proves all four paths incl. an error box leaking into a neighbouring step's window being ignored when that step has its own 2xx call | no |
 
 ## Prerequisites
 
@@ -56,12 +56,20 @@ node test/cascade-probe.cjs     # expect: midAnimation.pinTransform "none" (CSS 
                                 #         (inline styles do NOT beat WAAPI)
 node test/run-omniq-test.cjs    # expect: slotsRendered 10; countdown "tick in 60s"→"58s";
                                 #         quickClick counter 1 + 0 slots filled; drags fill
-                                #         FIFO; lockedMoveDx 0 / unlockedMoveDx 40; tick order
-                                #         = slot order; probe label "POST /api/facilities/upgrade"
+                                #         FIFO; afterRemove ['CIRCLE PANEL',
+                                #         'POST /api/facilities/upgrade'] (probe settled);
+                                #         lockedMoveDx 0 / unlockedMoveDx 40; tick order
+                                #         = slot order; tickOutcomes: detection true,
+                                #         {removed:1, failed:0, unknown:1}, slots 1, rows
+                                #         ['CIRCLE PANEL'] — the API-backed UPGRADE item
+                                #         (200) auto-removed, the navigation item kept;
+                                #         probe label "POST /api/facilities/upgrade"
                                 #         (body {"id":3}), attr fallback "POST /api/attr-fallback",
-                                #         apiCallsDuringProbes [] + restore-check proves the api
-                                #         client was restored; location labels "homeworld › speed
-                                #         up › COLLECT"; countdownAfterTick "tick in 60s";
+                                #         apiCallsRecorded ['POST /facilities/upgrade'] (only
+                                #         the tick's call — probes add zero) + restore-check
+                                #         proves the api client was restored; location labels
+                                #         "homeworld › speed up › COLLECT"; countdownAfterTick
+                                #         "tick in 60s";
                                 #         nativeTitlesInSlots [] (tooltips are the custom
                                 #         #omniq-tip div); warningFree.clean true (no "no page-
                                 #         world access" / "no server call captured" / "probe
@@ -71,7 +79,13 @@ node test/run-omniq-test.cjs    # expect: slotsRendered 10; countdown "tick in 6
                                 #         titleRestored "Fixture tooltip"; item labels "Development
                                 #         Station Level 2 › UPGRADE / N/A / RESEARCH"; ghostCheck
                                 #         all false + droptarget/overWindow true (no ghost pill,
-                                #         highlight is the feedback); minimized: head only
+                                #         highlight is the feedback); detection block (8f):
+                                #         outcomes {removed:1, failed:2, unknown:1}, slots 3,
+                                #         rows ['FAIL BOX', 'POST /api/fail-thing', 'MISSIONS']
+                                #         — 200 → removed, error box w/o server call → kept,
+                                #         HTTP 400 (responseStatus) → kept, navigation → kept;
+                                #         footHint "tick: 1 removed · 2 failed · 1 unknown";
+                                #         minimized: head only
                                 #         (slots/foot hidden), height collapses (359.5→30), ▢
                                 #         restores; minimized state persists across reload;
                                 #         afterReload keeps the queued item; pageErrors []

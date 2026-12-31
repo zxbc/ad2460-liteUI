@@ -97,10 +97,32 @@ A floating 10-slot action queue, for putting recurring UI actions on a timer:
   its server call (the game's handlers funnel into `api.get/post/put/del`).
   The footer shows a live **"tick in Ns"** countdown that resets on every tick;
   manual tick from the console: `__omniq.tick()`.
+- **Outcome detection (v2.8.0):** after each tick the queue works out what
+  every clicked button achieved, from signals readable in either injection
+  world — **Resource Timing** entries for the tick's `/api/` requests
+  (`responseStatus`: 2xx = success, non-2xx/network error = failure) and the
+  game's own **error boxes** (`.new_feedback_container` without `.ok`, watched
+  with a MutationObserver). Attribution windows are tiled per click
+  (`[tᵢ, tᵢ₊₁)`, 120 ms apart) so the game's background polling can't easily
+  steal another item's success. ~1.3 s after the tick:
+  - **success** → green flash, then the item is **removed from the queue
+    automatically** (no manual cleanup);
+  - **failure** (non-2xx, or an error box with no server call — the action
+    reported a failure itself, e.g. a client-side check) → red flash, item
+    stays;
+  - **unknown** (no call and no error — navigation, dialog-gated) → amber
+    flash, item stays;
+  - the footer flashes a summary (`tick: 1 removed · 2 failed · 1 unknown`)
+    and `__omniq.state().lastOutcomes` exposes the counts. Without Resource
+    Timing the tick keeps the old keep-everything behaviour. Residual risks:
+    a poll call landing inside a 120 ms window can flip an otherwise-unknown
+    item to success (low probability), and `quiet:true` failures are only
+    visible on browsers with `responseStatus` (Firefox 129+/Chrome 109+).
 - **Manage:** `×` removes one item (queue compacts), `clear all` empties it.
   Attempts are made without discrimination — an element that can't be found is
-  marked (amber flash) and stays in the queue for you to remove; the tick
-  summary shows fired/missed/errored counts.
+  marked (amber flash) and stays in the queue for you to remove; succeeded
+  items remove themselves (above); the tick summary shows fired/missed/errored
+  counts.
 - **Window:** drag it anywhere by the header; the `unlocked/locked` button
   freezes the position (defaults to unlocked); the `–` button minimizes the
   window to just its top (header) row — the 60 s tick keeps running while it
@@ -117,7 +139,7 @@ dialog will just be attempted/opened, not completed).
 ## Repo layout
 
 ```
-ad2460-no-anim.user.js   the userscript (v2.4.0) — install this
+ad2460-no-anim.user.js   the userscript (v2.8.0) — install this
 docs/animation-system.md how the game animates + the full fix history
 test/                    five headless-Chromium harnesses + probes
   └── README.md          what each harness proves, how to run them

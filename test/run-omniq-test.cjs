@@ -1,9 +1,12 @@
 #!/usr/bin/env node
 // Omni-queue test: the floating 10-slot window, long-press drag registration
 // from arbitrary interface buttons, FIFO insertion, per-slot remove, clear
-// all, lock/unlock window dragging, the 1→N tick replay, and localStorage
-// persistence across reload. Uses a fake "game" page: <button>, [role=button]
-// and a cursor:pointer <div>, each counting clicks in window.__order.
+// all, lock/unlock window dragging, the 1→N tick replay, v2.8.0 tick-outcome
+// detection (success auto-removes; error-box / HTTP failure / unknown kept),
+// and localStorage persistence across reload. Uses a fake "game" page:
+// <button>, [role=button] and a cursor:pointer <div>, each counting clicks in
+// window.__order; the fake api does REAL fetches to /api/* so Resource Timing
+// sees the requests (200 by default, 400 for paths containing 'fail').
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
@@ -23,6 +26,9 @@ const PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>omniq fixt
 <button id="btn-attr" class="fakebtn" onclick="api.post('/attr-fallback')">ATTR CALL</button>
 <button id="btn-navonly" class="fakebtn">NAV ONLY</button>
 <button id="btn-titled" class="fakebtn" title="Fixture tooltip">TITLED</button>
+<button id="btn-ok" class="fakebtn">OK THING</button>
+<button id="btn-failbox" class="fakebtn">FAIL BOX</button>
+<button id="btn-failhttp" class="fakebtn">FAIL HTTP</button>
 <div id="homeworld_content" style="margin:10px;padding:8px;border:1px dashed #345">
   <div class="settings_header">Facilities</div>
   <div class="speed_up_dialog">
@@ -56,15 +62,33 @@ const PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>omniq fixt
   };
   document.getElementById('btn-collect').onclick = function () { window.__fire('COLLECT ALL'); };
   document.getElementById('role-btn').onclick = function () { window.__fire('CIRCLE PANEL'); };
-  document.getElementById('ptr-div').onclick = function () { window.__fire('UPGRADE'); };
+  // UPGRADE acts on the server: the tick must see a real /api/ call for it
+  // (v2.8.0 outcome detection -> this item auto-removes after a success)
+  document.getElementById('ptr-div').onclick = function () { window.__fire('UPGRADE'); window.api.post('/facilities/upgrade', { id: 3 }); };
   document.getElementById('btn-nav').onclick = function () { window.__fire('MISSIONS'); };
-  // fake stand-in for the game's global api client (same shape: get/post/put/del)
+  // fake stand-in for the game's global api client (same shape: get/post/put/del).
+  // v2.8.0: it does a REAL fetch to /api/* so the page's Resource Timing sees
+  // the requests (the harness server answers 200, or 400 for paths containing
+  // 'fail'). The drop-probe still patches these methods away, so probes record
+  // nothing here and send nothing to the network.
   window.__apiCalls = [];
+  function __apiCall(method, p) {
+    window.__apiCalls.push(method + ' ' + p);
+    try { return fetch('/api' + p, { method: method }); } catch (e) { return Promise.resolve({ data: {} }); }
+  }
   window.api = {
-    get: function (p) { window.__apiCalls.push('GET ' + p); return Promise.resolve({ data: {} }); },
-    post: function (p, b) { window.__apiCalls.push('POST ' + p); return Promise.resolve({ data: {} }); },
-    put: function (p, b) { window.__apiCalls.push('PUT ' + p); return Promise.resolve({ data: {} }); },
-    del: function (p) { window.__apiCalls.push('DELETE ' + p); return Promise.resolve({ data: {} }); }
+    get: function (p) { return __apiCall('GET', p); },
+    post: function (p, b) { return __apiCall('POST', p); },
+    put: function (p, b) { return __apiCall('PUT', p); },
+    del: function (p) { return __apiCall('DELETE', p); }
+  };
+  // the game's error box: .new_feedback_container WITHOUT .ok (game2460.js
+  // systemFeedback adds ' ok' only for imageId != 1; API errors use imageId 1)
+  window.__fakeErrorBox = function () {
+    var d = document.createElement('div');
+    d.className = 'new_feedback_container';
+    d.textContent = 'Fixture error';
+    document.body.appendChild(d);
   };
   document.getElementById('btn-upg').onclick = function () { window.__fire('UPG FACILITY'); window.api.post('/facilities/upgrade', { id: 3 }); };
   // the property handler OVERRIDES the inline attribute, so the probe captures
@@ -72,6 +96,10 @@ const PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>omniq fixt
   document.getElementById('btn-attr').onclick = function () { window.__dialogOpened = (window.__dialogOpened || 0) + 1; };
   document.getElementById('btn-navonly').onclick = function () { window.__fire('NAV ONLY'); };
   document.getElementById('btn-titled').onclick = function () { window.__fire('TITLED'); };
+  // v2.8.0 detection fixtures: success / client-side error box / HTTP failure
+  document.getElementById('btn-ok').onclick = function () { window.__fire('OK THING'); window.api.post('/ok-thing'); };
+  document.getElementById('btn-failbox').onclick = function () { window.__fire('FAIL BOX'); window.__fakeErrorBox(); };
+  document.getElementById('btn-failhttp').onclick = function () { window.__fire('FAIL HTTP'); window.api.post('/fail-thing'); };
   // game-like action buttons: onclick set as PROPERTY (not attribute), terse
   // labels; the item they act on is named by the side panel beside them
   document.querySelector('#devcost .costbutton').onclick = function () { window.__fire('DEV UPGRADE'); };
@@ -84,7 +112,18 @@ const PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>omniq fixt
 </script>
 </body></html>`;
 
-const server = http.createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'text/html' }); res.end(PAGE); });
+// /api/* routes: 200 {data:{}} by default, 400 for paths containing 'fail'
+// (the fixture api does real fetches there so Resource Timing sees them)
+const server = http.createServer((req, res) => {
+	if (req.url.indexOf('/api/') === 0) {
+		const fail = req.url.indexOf('fail') !== -1;
+		res.writeHead(fail ? 400 : 200, { 'Content-Type': 'application/json' });
+		res.end(JSON.stringify({ data: fail ? { error: 'fixture failure' } : {} }));
+		return;
+	}
+	res.writeHead(200, { 'Content-Type': 'text/html' });
+	res.end(PAGE);
+});
 
 async function longPressDrag(p, srcSel, dropX, dropY) {
 	const b = await p.locator(srcSel).boundingBox();
@@ -159,7 +198,7 @@ async function slotRows(p) {
 
 		// 6) remove slot 1 via its × -> queue compacts (FIFO list semantics)
 		await p.locator('#omniq-slots .omniq-slot.filled').first().locator('.omniq-x').click();
-		await p.waitForTimeout(60);
+		await p.waitForTimeout(450); // let the drop probe (400 ms) settle -> deterministic label
 		out.afterRemove = { rows: (await slotRows(p)).filter(r => r.filled).map(r => r.name), state: await p.evaluate(() => window.__omniq.state().slots) };
 
 		// 7) lock: header drag must NOT move the window; unlock: it must
@@ -195,7 +234,9 @@ async function slotRows(p) {
 		out.minimized.restoredFootVisible = await p.locator('#omniq-foot').isVisible();
 		out.minimized.restoredHeight = (await p.locator('#omniq-win').boundingBox()).height;
 
-		// 8) tick: replays slots 1→N in order via el.click()
+		// 8) tick: replays slots 1→N in order via el.click(). v2.8.0: the
+		//    API-backed item (UPGRADE -> POST /facilities/upgrade) is
+		//    classified SUCCESS and auto-removed; the navigation item stays.
 		await p.evaluate(() => { window.__order.length = 0; });
 		await p.evaluate(() => window.__omniq.tick());
 		await p.waitForTimeout(900);
@@ -206,10 +247,20 @@ async function slotRows(p) {
 			countdownAfterTick: await p.locator('#omniq-last').textContent(),
 			nextTickIn: await p.evaluate(() => window.__omniq.state().nextTickIn)
 		};
+		// v2.8.0: classification lands ~1.3 s after the tick ends, removals
+		// 700 ms after that (green flash first)
+		await p.waitForTimeout(1700);
+		out.tickOutcomes = {
+			detection: await p.evaluate(() => window.__omniq.state().detection),
+			outcomes: await p.evaluate(() => window.__omniq.state().lastOutcomes),
+			slots: await p.evaluate(() => window.__omniq.state().slots),
+			rows: (await slotRows(p)).filter(r => r.filled).map(r => r.name)
+		};
 
 		// 8b) server-call detail: probe capture / attribute fallback / no-call.
-		//     Tooltips are the custom #omniq-tip div (hover a row to read it);
-		//     native title= on slot rows is forbidden (it can stick on screen).
+		//     Queue = CIRCLE PANEL (survivor of the step-8 tick) + 3 new items
+		//     = 4 rows. Tooltips are the custom #omniq-tip div (hover a row to
+		//     read it); native title= on slot rows is forbidden (it can stick).
 		const BAD_WARN = /no page-world access|no server call captured|probe skipped|unavailable here|dialog-gated/i;
 		async function dragAndWait(sel, ms) {
 			const ww = await p.locator('#omniq-win').boundingBox();
@@ -235,7 +286,9 @@ async function slotRows(p) {
 		out.callDetail = {
 			rows: filledNames8b.map((n, i) => ({ name: n, tip: tips8b[i] })),
 			nativeTitlesInSlots: await p.evaluate(() => Array.from(document.querySelectorAll('#omniq-slots [title]')).map(e => e.getAttribute('title'))),
-			apiCallsDuringProbes: await p.evaluate(() => window.__apiCalls.slice()),
+			// only the step-8 tick's call is recorded — the three drop probes
+			// intercept api.post and send nothing to the network
+			apiCallsRecorded: await p.evaluate(() => window.__apiCalls.slice()),
 			dialogOpened: await p.evaluate(() => window.__dialogOpened || 0)
 		};
 		// probe restoration: the fixture's own api still records calls afterwards
@@ -329,6 +382,28 @@ async function slotRows(p) {
 		const tipHiddenAfterLeave = await p.evaluate(() => document.getElementById('omniq-tip').style.display);
 		out.tipBehavior = { shownAgain: tipShownAgain, hiddenAfterLeave: tipHiddenAfterLeave };
 		out.titleRestored = await p.evaluate(() => document.getElementById('btn-titled').getAttribute('title'));
+
+		// 8f) v2.8.0 tick-outcome detection — four items covering every path:
+		//     OK THING   -> POST /api/ok-thing  -> 200   -> SUCCESS, auto-removed
+		//     FAIL BOX   -> error box, no server call    -> FAILURE (client-side)
+		//     FAIL HTTP  -> POST /api/fail-thing -> 400  -> FAILURE (responseStatus)
+		//     MISSIONS   -> navigation, no call, no box  -> UNKNOWN, kept
+		await p.click('#omniq-clear');
+		await p.waitForTimeout(60);
+		await dragAndWait('#btn-ok');
+		await dragAndWait('#btn-failbox');
+		await dragAndWait('#btn-failhttp');
+		await dragAndWait('#btn-nav');
+		await p.evaluate(() => { window.__order.length = 0; });
+		await p.evaluate(() => window.__omniq.tick());
+		await p.waitForTimeout(2900); // 4 steps (480 ms) + classify (1300 ms) + removal flash (700 ms)
+		out.detection = {
+			outcomes: await p.evaluate(() => window.__omniq.state().lastOutcomes),
+			slots: await p.evaluate(() => window.__omniq.state().slots),
+			rows: (await slotRows(p)).filter(r => r.filled).map(r => r.name),
+			order: await p.evaluate(() => window.__order.slice()),
+			footHint: await p.locator('#omniq-hint').textContent()
+		};
 
 		// 9) clear all
 		await p.click('#omniq-clear');
