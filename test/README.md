@@ -65,7 +65,8 @@ node test/run-omniq-test.cjs    # expect: slotsRendered 10; countdown "tick in 6
                                 #         ['CIRCLE PANEL'] — the API-backed UPGRADE item
                                 #         (200) auto-removed, the navigation item kept;
                                 #         probe label "POST /api/facilities/upgrade"
-                                #         (body {"id":3}), attr fallback "POST /api/attr-fallback",
+                                #         (v2.9.3: no request body is captured or
+                                #         stored — method+path only), attr fallback "POST /api/attr-fallback",
                                 #         apiCallsRecorded ['POST /facilities/upgrade'] (only
                                 #         the tick's call — probes add zero) + restore-check
                                 #         proves the api client was restored; location labels

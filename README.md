@@ -163,7 +163,13 @@ different panels (e.g. `#devcost` vs `#rescost` vs `#faccost`, all holding
 first-match-in-DOM search could click the wrong one or miss. Works from either
 injection world (page or content-script) — it's pure shared-DOM code. Note:
 items saved **before v2.9.1** have no panel context and resolve the old way —
-re-add them once after updating. Limitations: buttons inside same-page iframes
+re-add them once after updating. **v2.9.3 hardening:** the panel context is
+*required* when present (no cross-panel fallback — a miss keeps the item, a
+wrong click would act), text matching is exact ("SELL" can no longer resolve to
+"SELL ALL"), visible candidates win within the panel, `fp.tag` is validated to
+a plain tag name before it reaches `querySelectorAll`, malformed saved entries
+are dropped on load, and an item that throws can no longer stall the tick
+chain. Limitations: buttons inside same-page iframes
 aren't reachable, and replay is a plain `el.click()` (a button needing a
 mousedown-first gesture or a confirmation dialog will just be attempted/opened,
 not completed).
@@ -171,7 +177,7 @@ not completed).
 ## Repo layout
 
 ```
-ad2460-no-anim.user.js   the userscript (v2.9.2) — install this
+ad2460-no-anim.user.js   the userscript (v2.9.3) — install this
 docs/animation-system.md how the game animates + the full fix history
 test/                    six headless-Chromium harnesses + probes
   └── README.md          what each harness proves, how to run them

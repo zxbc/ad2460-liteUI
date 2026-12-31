@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AD2460 — Disable UI animations
 // @namespace    https://www.ad2460.com/
-// @version      2.9.2
+// @version      2.9.3
 // @description  Kills every AD2460 UI animation (panels/slides/fades appear instantly) + adds the OMNI-QUEUE: a floating window with 10 slots — drag any interface button into it and the queued actions are replayed on your chosen interval (slider 0–10 min; 0 pauses), with a live countdown, descriptive slot labels, and automatic removal of items whose tick activation succeeded. Production ORDER buttons re-pick their ship automatically after a page refresh.
 // @author       a3dess
 // @match        https://www.ad2460.com/*
@@ -65,12 +65,27 @@
  *   unaffected. Pure DOM, so it works in the isolated content-script world.
  *   Production only for now; research/development/facility can follow the same
  *   pattern. Items queued before 2.9.2 carry no capture — re-add them once.
+ *
+ * v2.9.3 — hardening pass (second-opinion security review).
+ *
+ *   Resolution is stricter so a tick can never click a WRONG button: the
+ *   fingerprint's panel context (aid) is REQUIRED when present (no cross-panel
+ *   first-match-in-DOM fallback), text matching is exact (the old prefix match
+ *   let "SELL" resolve to "SELL ALL"), visible candidates win within a panel,
+ *   and fp.tag is validated to a plain tag name before it reaches
+ *   querySelectorAll. Malformed saved entries are dropped on load, and an item
+ *   that throws can no longer stall the tick chain. Also: the drop probe no
+ *   longer stores request bodies (they landed in localStorage in plain text),
+ *   the fx patch poll stops once patched (it re-ran ~66x/s forever), the
+ *   matchMedia fake answers false to prefers-reduced-motion:no-preference
+ *   (answering yes to both is self-contradictory), and the auto-diag logs
+ *   origin+pathname only (a URL query can carry tokens).
  */
 
 (function () {
 	'use strict';
 
-	var VERSION = '2.9.2';
+	var VERSION = '2.9.3';
 
 	/* ---------- 0. target window + load diagnostics ---------- */
 
@@ -177,8 +192,10 @@
 				win.matchMedia = function (query) {
 					var mql = origMatchMedia.call(win, query);
 					if (typeof query === 'string' && query.indexOf('prefers-reduced-motion') !== -1) {
+						// v2.9.3: only "reduce" fakes true — "no-preference" must
+						// stay false (answering yes to both is self-contradictory).
 						return {
-							matches: true, media: query, onchange: null,
+							matches: query.indexOf('no-preference') === -1, media: query, onchange: null,
 							addListener: function () {}, removeListener: function () {},
 							addEventListener: function () {}, removeEventListener: function () {},
 							dispatchEvent: function () { return false; }
@@ -365,7 +382,13 @@
 	var poll = setInterval(function () {
 		ticks++;
 		var done = patchIfReady();
-		if (!done && ticks > 4000) {
+		if (done) {
+			// v2.9.3: stop — this used to keep re-running (and re-patching)
+			// at 15 ms (~66x/s) forever even after fx was patched.
+			clearInterval(poll);
+			return;
+		}
+		if (ticks > 4000) {
 			clearInterval(poll);
 			poll = setInterval(patchIfReady, 500);
 		}
@@ -472,7 +495,11 @@
 			getAnimationsAvailable: getAnimationsAvailable,
 			reducedMotionFaked: safe(function () { return W.matchMedia('(prefers-reduced-motion: reduce)').matches === true; }, false),
 			nukeStylePresent: safe(function () { return !!(W.document && W.document.getElementById && W.document.getElementById('ad2460-no-anim')); }, false),
-			href: safe(function () { return W.location ? W.location.href : 'n/a'; }, 'n/a'),
+			href: safe(function () {
+				// v2.9.3: origin+pathname only — the auto-diag gets pasted into
+				// chats/issue trackers, and a URL query can carry tokens.
+				return W.location ? (W.location.origin + W.location.pathname) : 'n/a';
+			}, 'n/a'),
 			isTop: safe(function () { return W === W.top; }, 'cross-origin'),
 			frames: safe(function () { return W.frames ? W.frames.length : 0; }, 'n/a'),
 			layout: layout,
@@ -637,7 +664,20 @@
 				if (!raw) { return; }
 				var s = JSON.parse(raw);
 				if (s && Array.isArray(s.slots)) {
-					slots = s.slots.filter(function (it) { return it && it.fp && it.fp.tag; }).slice(0, SLOT_COUNT);
+					// v2.9.3: trust only well-formed saved entries — fp.tag is
+					// used as a CSS selector and repPick drives DOM clicks, so
+					// anything malformed is dropped (or defused) rather than run.
+					slots = s.slots.filter(function (it) {
+						if (!it || typeof it !== 'object') { return false; }
+						if (!it.fp || typeof it.fp !== 'object' || typeof it.fp.tag !== 'string' || !/^[a-z]+$/i.test(it.fp.tag)) { return false; }
+						if (it.repPick != null) {
+							var okRep = it.repPick.kind === 'production' && typeof it.repPick.ship === 'string' && it.repPick.ship.length > 0;
+							if (!okRep) { it.repPick = null; }
+							else if (it.repPick.icon != null && typeof it.repPick.icon !== 'string') { it.repPick.icon = null; }
+						}
+						if (it.call != null && (typeof it.call !== 'object' || typeof it.call.path !== 'string')) { it.call = null; }
+						return true;
+					}).slice(0, SLOT_COUNT);
 				}
 				if (s && typeof s.locked === 'boolean') { locked = s.locked; }
 				if (s && typeof s.minimized === 'boolean') { minimized = s.minimized; }
@@ -697,13 +737,28 @@
 		function looksLike(el, fp, strict) {
 			if (fp.text) {
 				var t = normText(el.textContent || '').slice(0, 60);
-				if (t !== fp.text && t.indexOf(fp.text) !== 0 && fp.text.indexOf(t) !== 0) { return false; }
+				// v2.9.3: EXACT match — the old prefix match let "SELL" resolve
+				// to "SELL ALL". Captures truncated at 60 chars still work:
+				// both sides are sliced to 60, so a longer live text that starts
+				// with the capture compares equal.
+				if (t !== fp.text) { return false; }
 			}
 			if (strict && fp.cls0) {
 				var cls = ' ' + ((typeof el.className === 'string' ? el.className : '') || '') + ' ';
 				if (cls.indexOf(' ' + fp.cls0 + ' ') === -1) { return false; }
 			}
 			return true;
+		}
+
+		// v2.9.3: visibility — display:none (on the element or an ancestor)
+		// yields no client rects. Used to prefer on-screen candidates within
+		// the correct panel; never alone a rejection reason (a closed panel's
+		// button still fires when clicked, and must not be "missed").
+		function isVisible(el) {
+			try {
+				if (!el.isConnected) { return false; }
+				return el.getClientRects().length > 0;
+			} catch (e) { return true; }
 		}
 
 		function resolveFp(fp, liveEl) {
@@ -714,17 +769,28 @@
 					if (byId && looksLike(byId, fp, false)) { return byId; }
 				} catch (e) {}
 			}
+			// v2.9.3: fp.tag must be a plain tag name — stored entries are
+			// data, not code; an arbitrary string never reaches querySelectorAll.
+			if (typeof fp.tag !== 'string' || !/^[a-z]+$/i.test(fp.tag)) { return null; }
 			var cands = [];
-			try { cands = document.querySelectorAll((fp.tag || '*').toLowerCase()); } catch (e) {}
+			try { cands = document.querySelectorAll(fp.tag.toLowerCase()); } catch (e) {}
 			// v2.9.1: prefer a strict match from the SAME panel context (the
-			// ancestor id captured at drag time) before falling back to
-			// first-match-in-DOM. Old fingerprints without `aid` skip this and
-			// resolve exactly as before — such items may need one re-add.
+			// ancestor id captured at drag time). v2.9.3: when `aid` is present
+			// it is REQUIRED — there is no first-match-in-DOM fallback into
+			// other panels (a wrong click is an ACTION; a miss only keeps the
+			// item). Within the panel, a visible candidate wins; a hidden one
+			// (closed panel) still resolves — its handler fires on click.
 			if (fp.aid) {
+				var hidden = null;
 				for (var a = 0; a < cands.length; a++) {
-					if (ancestorId(cands[a]) === fp.aid && looksLike(cands[a], fp, true)) { return cands[a]; }
+					if (ancestorId(cands[a]) === fp.aid && looksLike(cands[a], fp, true)) {
+						if (isVisible(cands[a])) { return cands[a]; }
+						if (!hidden) { hidden = cands[a]; }
+					}
 				}
+				return hidden;
 			}
+			// no panel context (pre-v2.9.1 items): the old generic search
 			for (var pass = 0; pass < 2; pass++) {
 				for (var i = 0; i < cands.length; i++) {
 					if (looksLike(cands[i], fp, pass === 0)) { return cands[i]; }
@@ -1373,10 +1439,6 @@
 			return null;
 		}
 
-		function safeJson(o) {
-			try { var s = JSON.stringify(o); return (s && s.length > 60) ? s.slice(0, 57) + '…' : s; } catch (e) { return null; }
-		}
-
 		function wirePath(p) { return /^\/api\//.test(p) ? p : '/api' + p; }
 
 		function attrCallInfo(el) {
@@ -1396,11 +1458,13 @@
 					originals[k] = apiObj[k];
 					apiObj[k] = function (a, b) {
 						if (!captured) {
-							var method = VERBS[k];
 							captured = {
-								method: method,
+								method: VERBS[k],
 								path: String(a == null ? '' : a),
-								body: (method === 'POST' || method === 'PUT') && b && typeof b === 'object' ? safeJson(b) : null,
+								// v2.9.3: the request BODY is never captured or
+								// stored — it landed in localStorage in plain text
+								// (and labels only need method + path).
+								body: null,
 								via: 'probe'
 							};
 						}
@@ -1466,8 +1530,7 @@
 			var t = 'button: ' + (it.label || it.name);
 			if (it.context) { t += ' · ' + it.context; }
 			if (it.call) {
-				t += ' · ' + it.call.method + ' ' + wirePath(it.call.path) +
-					(it.call.body ? ' · body ' + it.call.body : '') + ' · via ' + it.call.via;
+				t += ' · ' + it.call.method + ' ' + wirePath(it.call.path) + ' · via ' + it.call.via;
 			}
 			return t;
 		}
@@ -1826,19 +1889,7 @@
 			row.classList.add(cls);
 			setTimeout(function () { row.classList.remove(cls); }, 1300);
 		}
-		function tickStep(list, i, manual) {
-			if (i >= list.length) {
-				lastTickAt = Date.now();
-				ticking = false;
-				tickClock();
-				if (manual) { flashFoot('tick now: ' + lastCounts.ok + ' fired · ' + lastCounts.miss + ' missed · ' + lastCounts.err + ' errored', 4000); }
-				if (hasTiming && tickRun) {
-					// classify once responses + error boxes have had time to land
-					var run = tickRun;
-					setTimeout(function () { classifyTick(run); }, CLASSIFY_DELAY_MS);
-				}
-				return;
-			}
+		function tickItem(list, i) {
 			var item = list[i];
 			// v2.9.2: production auto re-pick — re-select the captured ship so the
 			// game re-activates the ORDER button (dead after a page refresh).
@@ -1865,6 +1916,28 @@
 				item.el = el;
 				try { el.click(); lastCounts.ok++; markRow(row, 'omniq-ok'); if (tickRun) { tickRun.results[i] = 'ok'; } }
 				catch (e) { lastCounts.err++; markRow(row, 'omniq-err'); if (tickRun) { tickRun.results[i] = 'err'; } }
+			}
+		}
+		function tickStep(list, i, manual) {
+			if (i >= list.length) {
+				lastTickAt = Date.now();
+				ticking = false;
+				tickClock();
+				if (manual) { flashFoot('tick now: ' + lastCounts.ok + ' fired · ' + lastCounts.miss + ' missed · ' + lastCounts.err + ' errored', 4000); }
+				if (hasTiming && tickRun) {
+					// classify once responses + error boxes have had time to land
+					var run = tickRun;
+					setTimeout(function () { classifyTick(run); }, CLASSIFY_DELAY_MS);
+				}
+				return;
+			}
+			// v2.9.3: one bad item must never stall the chain — a throw is
+			// counted as an error for that item and the tick moves on.
+			try { tickItem(list, i); }
+			catch (e) {
+				lastCounts.err++;
+				markRow(slotRow(i), 'omniq-err');
+				if (tickRun) { tickRun.results[i] = 'err'; }
 			}
 			setTimeout(function () { tickStep(list, i + 1, manual); }, STAGGER_MS);
 		}
