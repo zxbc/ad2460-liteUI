@@ -1,8 +1,8 @@
 # Tests
 
 Four headless-Chromium harnesses + one probe, each proving one link of the
-chain from "the game animates" to "the script makes it instant". All output
-JSON on stdout.
+chain from "the game animates" to "the script makes it instant" — plus the
+omni-queue harness. All output JSON on stdout.
 
 | Harness | Proves | Needs game fixtures? |
 |---|---|---|
@@ -11,6 +11,7 @@ JSON on stdout.
 | `run-ext-test.cjs` | Cross-world mechanism: a **real MV3 extension** (content script = isolated world) sees the page's WAAPI animation via `getAnimations()`, `finish()` jumps it to the end state, and the page-world `onfinish` fires | no |
 | `run-sweep-test.cjs` | The sweep path (the CSP/content-script scenario): animations created via the `Animation` constructor — which **bypasses** the userscript's `Element.prototype.animate` hook, so they genuinely run — are ended by `document.getAnimations()`+`finish()`; baseline poll and interaction burst both work; `animationsFinished` climbs | no |
 | `cascade-probe.cjs` | Empirical basis for the CSS-nuke choice: CSS `!important` overrides a running WAAPI animation; inline-style forcing does not | no |
+| `run-omniq-test.cjs` | OMNI-QUEUE: window renders 10 slots; normal quick clicks still fire handlers without registering; long-press drags of `<button>` / `[role=button]` / `cursor:pointer` divs register FIFO (drop aimed at slot 7 lands in slot 2); `×` removes and compacts; lock blocks header-drag, unlock allows it; tick replays slots 1→N in order via clicks; `clear all` empties; footer countdown decrements in real time and resets to 60 s on tick; queue + position persist across reload | no |
 
 ## Prerequisites
 
@@ -53,6 +54,12 @@ node test/cascade-probe.cjs     # expect: midAnimation.pinTransform "none" (CSS 
                                 #         beats a running WAAPI anim) while animTransform is
                                 #         mid-flight; inlineForced.transform stays mid-flight
                                 #         (inline styles do NOT beat WAAPI)
+node test/run-omniq-test.cjs    # expect: slotsRendered 10; countdown "tick in 60s"→"58s";
+                                #         quickClick counter 1 + 0 slots filled; drags fill
+                                #         FIFO ['COLLECT ALL','CIRCLE PANEL','UPGRADE'];
+                                #         lockedMoveDx 0 / unlockedMoveDx 40; tick order =
+                                #         slot order; countdownAfterTick "tick in 60s";
+                                #         afterReload keeps the queued item; pageErrors []
 ```
 
 Every harness exits non-zero with a JSON `{error: …}` when its prerequisites

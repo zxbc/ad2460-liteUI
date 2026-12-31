@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         AD2460 — Disable UI animations
 // @namespace    https://www.ad2460.com/
-// @version      2.3.0
-// @description  Kills every AD2460 UI animation. Patches the game's fx module when the script can reach the page's JS, and — for CSP-isolated contexts (Firefox + Violentmonkey on ad2460.com) — finishes every running Web-Animations API animation through the shared DOM, so slides/panels/dissolves appear instantly. Auto-prints a flat console diagnostic.
+// @version      2.4.0
+// @description  Kills every AD2460 UI animation (panels/slides/fades appear instantly) + adds the OMNI-QUEUE: a floating window with 10 slots — drag any interface button into it and the queued actions are replayed once per minute, with a live countdown to the next tick.
 // @author       a3dess
 // @match        https://www.ad2460.com/*
 // @match        https://ad2460.com/*
@@ -55,7 +55,7 @@
 (function () {
 	'use strict';
 
-	var VERSION = '2.3.0';
+	var VERSION = '2.4.0';
 
 	/* ---------- 0. target window + load diagnostics ---------- */
 
@@ -460,7 +460,8 @@
 			href: safe(function () { return W.location ? W.location.href : 'n/a'; }, 'n/a'),
 			isTop: safe(function () { return W === W.top; }, 'cross-origin'),
 			frames: safe(function () { return W.frames ? W.frames.length : 0; }, 'n/a'),
-			layout: layout
+			layout: layout,
+			omniq: (function () { try { return (window.__omniq && window.__omniq.state) ? window.__omniq.state() : null; } catch (e) { return null; } })()
 		};
 	}
 
@@ -483,4 +484,585 @@
 			} catch (e) {}
 		}
 	}, 6000);
+})();
+
+/* =====================================================================
+ * 7. OMNI-QUEUE (v2.4.0) — a floating action queue.
+ *
+ * A small draggable window with 10 slots. Hold any interface button in the
+ * game for ~½s and drag it onto the window: the button is registered (FIFO —
+ * it always lands in the next free slot, no matter where you drop it) and
+ * replayed by the queue. Every 60s the queue walks slots 1→10 and clicks each
+ * registered element, which executes whatever the button does — a navigation
+ * switch or its server call (the game's buttons carry .onclick / onclick=
+ * handlers that funnel into api.get/post/put/del). Attempts are made without
+ * discrimination: found elements are clicked, missing ones are marked and
+ * left in place for the user to remove (× per slot, or "clear all").
+ *
+ * Works from either injection world (page or isolated content-script): it is
+ * pure shared-DOM code. Element identity survives re-renders via a
+ * fingerprint (tag + id + first class + text), re-resolved on every tick;
+ * queue contents, window position and lock state persist in localStorage.
+ *
+ * Limitations (by design, for now):
+ *  - buttons inside same-page iframes are not reachable (no cross-frame drag);
+ *  - replay is el.click() — buttons that need a mousedown-first gesture or
+ *    confirmation dialog will just open the dialog (attempted, not completed);
+ *  - the 60s tick is fixed; manual tick via __omniq.tick() in the console.
+ * ===================================================================== */
+(function omniQueue() {
+	'use strict';
+	try {
+		if (window.__omniqLoaded) { return; }
+		window.__omniqLoaded = true;
+
+		var SLOT_COUNT = 10;
+		var TICK_MS = 60000;
+		var STAGGER_MS = 120;
+		var LONG_PRESS_MS = 450;
+		var MOVE_CANCEL_PX = 10;
+		var STORE_KEY = 'ad2460-liteUI.omniq.v1';
+
+		/* the window we can script against (mirrors the main section's logic,
+		   so the page console can reach __omniq even in page-mode injection) */
+		var W = window;
+		try {
+			if (typeof unsafeWindow !== 'undefined' && unsafeWindow) {
+				var uw = unsafeWindow;
+				try { if (uw.wrappedJSObject) { uw = uw.wrappedJSObject; } } catch (e) {}
+				if (uw) { W = uw; }
+			}
+		} catch (e) {}
+
+		/* ---------- state ---------- */
+		var slots = [];       // {name, fp:{tag,id,cls0,text}, el:(live ref, memory only)}
+		var locked = false;
+		var pos = null;       // {x,y} in css px; null = default CSS position (right side)
+		var lastTickAt = 0;
+		var lastCounts = { ok: 0, miss: 0, err: 0 };
+		var ticking = false;
+		var nextTickAt = 0;      // ts of the next tick fire; the footer counts down to it
+		var tickTimer = null;
+
+		var win = null, slotsHost = null, footHint = null, footLast = null, lockBtn = null;
+
+		function loadState() {
+			try {
+				var raw = localStorage.getItem(STORE_KEY);
+				if (!raw) { return; }
+				var s = JSON.parse(raw);
+				if (s && Array.isArray(s.slots)) {
+					slots = s.slots.filter(function (it) { return it && it.fp && it.fp.tag; }).slice(0, SLOT_COUNT);
+				}
+				if (s && typeof s.locked === 'boolean') { locked = s.locked; }
+				if (s && s.pos && typeof s.pos.x === 'number' && typeof s.pos.y === 'number') { pos = { x: s.pos.x, y: s.pos.y }; }
+			} catch (e) { /* corrupted store -> fresh start */ }
+		}
+		function saveState() {
+			try {
+				localStorage.setItem(STORE_KEY, JSON.stringify({
+					slots: slots.map(function (it) { return { name: it.name, fp: it.fp }; }),
+					locked: locked,
+					pos: pos
+				}));
+			} catch (e) { /* storage blocked/full */ }
+		}
+
+		/* ---------- labels + fingerprints ---------- */
+		function normText(t) { return (t || '').replace(/\s+/g, ' ').trim(); }
+
+		function labelFor(el) {
+			var t = normText(el.getAttribute('aria-label') || el.getAttribute('title') || el.textContent || '');
+			if (!t) {
+				t = normText(el.id || (typeof el.className === 'string' ? el.className.trim().split(/\s+/)[0] : '') || el.tagName.toLowerCase());
+			}
+			return t.length > 28 ? t.slice(0, 27) + '…' : t;
+		}
+
+		function fpFor(el) {
+			var cls = (typeof el.className === 'string' ? el.className.trim() : '') || '';
+			return {
+				tag: el.tagName,
+				id: el.id || null,
+				cls0: cls ? cls.split(/\s+/)[0] : null,
+				text: normText(el.textContent || '').slice(0, 60) || null
+			};
+		}
+
+		function looksLike(el, fp, strict) {
+			if (fp.text) {
+				var t = normText(el.textContent || '').slice(0, 60);
+				if (t !== fp.text && t.indexOf(fp.text) !== 0 && fp.text.indexOf(t) !== 0) { return false; }
+			}
+			if (strict && fp.cls0) {
+				var cls = ' ' + ((typeof el.className === 'string' ? el.className : '') || '') + ' ';
+				if (cls.indexOf(' ' + fp.cls0 + ' ') === -1) { return false; }
+			}
+			return true;
+		}
+
+		function resolveFp(fp, liveEl) {
+			if (liveEl && liveEl.isConnected && looksLike(liveEl, fp, true)) { return liveEl; }
+			if (fp.id) {
+				try {
+					var byId = document.getElementById(fp.id);
+					if (byId && looksLike(byId, fp, false)) { return byId; }
+				} catch (e) {}
+			}
+			var cands = [];
+			try { cands = document.querySelectorAll((fp.tag || '*').toLowerCase()); } catch (e) {}
+			for (var pass = 0; pass < 2; pass++) {
+				for (var i = 0; i < cands.length; i++) {
+					if (looksLike(cands[i], fp, pass === 0)) { return cands[i]; }
+				}
+			}
+			return null;
+		}
+
+		/* ---------- styles (no animations — the nuke would zero them anyway) ---------- */
+		var CSS = [
+			'#omniq-win { position: fixed; z-index: 2147483000; right: 14px; top: 90px; width: 264px;',
+			'  background: rgba(8,12,16,0.93); border: 1px solid #2c3e50; border-radius: 6px;',
+			'  color: #c8d4dc; font: 12px/1.45 system-ui, "Segoe UI", sans-serif;',
+			'  box-shadow: 0 4px 18px rgba(0,0,0,0.45); }',
+			'#omniq-win.omniq-dragging-win { opacity: 0.92; }',
+			'#omniq-head { display: flex; align-items: center; gap: 6px; padding: 5px 8px;',
+			'  cursor: grab; border-bottom: 1px solid #22303c; user-select: none; -webkit-user-select: none; }',
+			'#omniq-win.omniq-locked #omniq-head { cursor: default; }',
+			'#omniq-title { flex: 1; font-weight: 600; font-size: 11px; letter-spacing: 0.08em; color: #8fb8d0; }',
+			'#omniq-head button { background: #16222c; color: #9fb4c2; border: 1px solid #2c3e50; border-radius: 3px;',
+			'  font-size: 10px; padding: 2px 6px; cursor: pointer; font-family: inherit; }',
+			'#omniq-head button:hover { background: #1d2f3d; color: #dce8f0; }',
+			'#omniq-slots { padding: 4px; display: flex; flex-direction: column; gap: 2px; }',
+			'.omniq-slot { display: flex; align-items: center; gap: 6px; min-height: 22px; padding: 2px 6px;',
+			'  border-radius: 3px; background: rgba(255,255,255,0.02); border: 1px solid transparent; }',
+			'.omniq-slot.filled { background: rgba(70,110,140,0.12); border-color: #24384a; }',
+			'.omniq-num { flex: none; width: 14px; text-align: right; color: #5a7386; font-size: 10px; }',
+			'.omniq-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
+			'.omniq-slot:not(.filled) .omniq-name { color: #41525f; }',
+			'.omniq-x { flex: none; background: none; border: none; color: #7a93a5; font-size: 13px; line-height: 1;',
+			'  cursor: pointer; padding: 0 2px; font-family: inherit; }',
+			'.omniq-x:hover { color: #e08080; }',
+			'.omniq-slot.omniq-ok { border-color: #3f7a4f; background: rgba(60,140,80,0.18); }',
+			'.omniq-slot.omniq-miss { border-color: #7a5f3f; background: rgba(140,100,50,0.15); }',
+			'.omniq-slot.omniq-err { border-color: #7a3f3f; background: rgba(140,50,50,0.15); }',
+			'#omniq-foot { display: flex; justify-content: space-between; gap: 6px; padding: 4px 8px;',
+			'  border-top: 1px solid #22303c; color: #5a7386; font-size: 10px; }',
+			'#omniq-win.omniq-droptarget { border-color: #4f86ad; }',
+			'#omniq-win.omniq-over { border-color: #6fae6f; box-shadow: 0 0 0 2px rgba(111,174,111,0.4), 0 4px 18px rgba(0,0,0,0.45); }',
+			'#omniq-win.omniq-full { border-color: #ae6f6f; }',
+			'#omniq-ghost { position: fixed; z-index: 2147483001; pointer-events: none; max-width: 220px;',
+			'  overflow: hidden; white-space: nowrap; text-overflow: ellipsis;',
+			'  background: #1d3448; color: #dcecf8; border: 1px solid #4f86ad; border-radius: 4px;',
+			'  padding: 3px 8px; font: 11px system-ui, sans-serif; }',
+			'html.omniq-selectoff, html.omniq-selectoff * { user-select: none !important; -webkit-user-select: none !important; }'
+		].join('\n');
+
+		/* ---------- rendering ---------- */
+		function renderSlots() {
+			if (!slotsHost) { return; }
+			slotsHost.textContent = '';
+			for (var i = 0; i < SLOT_COUNT; i++) {
+				var row = document.createElement('div');
+				row.className = 'omniq-slot' + (slots[i] ? ' filled' : '');
+				row.setAttribute('data-idx', String(i));
+				var num = document.createElement('span');
+				num.className = 'omniq-num';
+				num.textContent = String(i + 1);
+				row.appendChild(num);
+				var name = document.createElement('span');
+				name.className = 'omniq-name';
+				name.textContent = slots[i] ? slots[i].name : '—';
+				if (slots[i]) { name.title = slots[i].name; }
+				row.appendChild(name);
+				if (slots[i]) {
+					var x = document.createElement('button');
+					x.type = 'button';
+					x.className = 'omniq-x';
+					x.textContent = '×';
+					x.title = 'Remove from queue';
+					(function (idx) {
+						x.addEventListener('click', function (ev) { ev.stopPropagation(); removeAt(idx); });
+					})(i);
+					row.appendChild(x);
+				}
+				slotsHost.appendChild(row);
+			}
+		}
+
+		function updateFoot() {
+			if (!footHint) { return; }
+			footHint.textContent = 'hold a button ≈½s → drag here · ticks every 60s';
+		}
+		function tickClock() {
+			if (!footLast) { return; }
+			var rem = nextTickAt ? Math.max(0, Math.ceil((nextTickAt - Date.now()) / 1000)) : Math.round(TICK_MS / 1000);
+			footLast.textContent = 'tick in ' + rem + 's';
+			footLast.title = lastTickAt
+				? ('last tick ' + new Date(lastTickAt).toTimeString().slice(0, 8) + ' · ' + lastCounts.ok + '✓ ' + lastCounts.miss + '✗ ' + lastCounts.err + '!')
+				: 'no tick yet';
+		}
+
+		function flashFoot(msg, ms) {
+			if (!footHint) { return; }
+			footHint.textContent = msg;
+			if (footHint._t) { clearTimeout(footHint._t); }
+			footHint._t = setTimeout(function () { updateFoot(); }, ms || 2500);
+		}
+
+		function flashWin(cls, ms) {
+			if (!win) { return; }
+			win.classList.add(cls);
+			setTimeout(function () { win.classList.remove(cls); }, ms || 900);
+		}
+
+		function updateLockBtn() {
+			if (!lockBtn) { return; }
+			lockBtn.textContent = locked ? 'locked' : 'unlocked';
+			lockBtn.title = locked ? 'Window position locked — click to unlock' : 'Window unlocked — click to lock the position';
+			if (win) { win.classList.toggle('omniq-locked', locked); }
+		}
+
+		function applyPos() {
+			if (!win || !pos) { return; }
+			var x = Math.max(4, Math.min((window.innerWidth || 1200) - 80, pos.x));
+			var y = Math.max(4, Math.min((window.innerHeight || 800) - 60, pos.y));
+			win.style.left = x + 'px';
+			win.style.top = y + 'px';
+			win.style.right = 'auto';
+			pos = { x: x, y: y };
+		}
+
+		function buildUI() {
+			var head = document.head || document.documentElement;
+			if (!document.getElementById('omniq-style')) {
+				var st = document.createElement('style');
+				st.id = 'omniq-style';
+				st.textContent = CSS;
+				head.appendChild(st);
+			}
+			if (win && win.isConnected) { return; }
+			win = document.createElement('div');
+			win.id = 'omniq-win';
+
+			var hd = document.createElement('div');
+			hd.id = 'omniq-head';
+			var title = document.createElement('span');
+			title.id = 'omniq-title';
+			title.textContent = 'OMNI-QUEUE';
+			hd.appendChild(title);
+			var clearBtn = document.createElement('button');
+			clearBtn.id = 'omniq-clear';
+			clearBtn.type = 'button';
+			clearBtn.textContent = 'clear all';
+			clearBtn.title = 'Remove all queued items';
+			lockBtn = document.createElement('button');
+			lockBtn.id = 'omniq-lock';
+			lockBtn.type = 'button';
+			hd.appendChild(clearBtn);
+			hd.appendChild(lockBtn);
+
+			slotsHost = document.createElement('div');
+			slotsHost.id = 'omniq-slots';
+
+			var ft = document.createElement('div');
+			ft.id = 'omniq-foot';
+			footHint = document.createElement('span');
+			footHint.id = 'omniq-hint';
+			footLast = document.createElement('span');
+			footLast.id = 'omniq-last';
+			ft.appendChild(footHint);
+			ft.appendChild(footLast);
+
+			win.appendChild(hd);
+			win.appendChild(slotsHost);
+			win.appendChild(ft);
+			(document.body || head).appendChild(win);
+
+			hd.addEventListener('pointerdown', onHeadDown);
+			clearBtn.addEventListener('click', function (ev) { ev.stopPropagation(); clearAll(); });
+			lockBtn.addEventListener('click', function (ev) { ev.stopPropagation(); toggleLock(); });
+		}
+
+		/* ---------- queue mutations ---------- */
+		function removeAt(i) {
+			if (i < 0 || i >= slots.length) { return; }
+			slots.splice(i, 1);
+			renderSlots();
+			saveState();
+		}
+		function clearAll() {
+			if (!slots.length) { return; }
+			slots = [];
+			renderSlots();
+			saveState();
+			updateFoot();
+			flashFoot('queue cleared', 1800);
+		}
+		function toggleLock() {
+			locked = !locked;
+			updateLockBtn();
+			saveState();
+			flashFoot(locked ? 'window locked' : 'window unlocked', 1500);
+		}
+		function addItem(el, fp, name) {
+			if (slots.length >= SLOT_COUNT) {
+				flashFoot('queue full (' + SLOT_COUNT + '/' + SLOT_COUNT + ')');
+				flashWin('omniq-full');
+				return;
+			}
+			// FIFO: always append to the next free slot, wherever it was dropped.
+			slots.push({ name: name, fp: fp, el: el });
+			renderSlots();
+			saveState();
+			flashFoot('queued: ' + name, 1800);
+		}
+
+		/* ---------- window dragging (header) ---------- */
+		function onHeadDown(ev) {
+			if (ev.target && ev.target.closest && ev.target.closest('button')) { return; }
+			if (locked) { flashFoot('window locked — click "locked" to move it', 1800); return; }
+			if (ev.pointerType === 'mouse' && ev.button !== 0) { return; }
+			ev.preventDefault();
+			var r = win.getBoundingClientRect();
+			var ox = ev.clientX - r.left;
+			var oy = ev.clientY - r.top;
+			win.classList.add('omniq-dragging-win');
+			function mv(e2) {
+				var x = Math.max(4, Math.min((window.innerWidth || 1200) - 60, e2.clientX - ox));
+				var y = Math.max(4, Math.min((window.innerHeight || 800) - 40, e2.clientY - oy));
+				win.style.left = x + 'px';
+				win.style.top = y + 'px';
+				win.style.right = 'auto';
+			}
+			function up() {
+				window.removeEventListener('pointermove', mv, true);
+				window.removeEventListener('pointerup', up, true);
+				window.removeEventListener('pointercancel', up, true);
+				win.classList.remove('omniq-dragging-win');
+				var r2 = win.getBoundingClientRect();
+				pos = { x: r2.left, y: r2.top };
+				saveState();
+			}
+			window.addEventListener('pointermove', mv, true);
+			window.addEventListener('pointerup', up, true);
+			window.addEventListener('pointercancel', up, true);
+		}
+
+		/* ---------- long-press drag: any interface button -> queue ---------- */
+		var press = null;    // {startX,startY,lastX,lastY,el,timer}
+		var drag = null;     // {el,fp,name,ghost}
+		var dragOver = false;
+		var justDragged = 0;
+
+		function inOmniq(node) {
+			try { return !!(node && node.closest && node.closest('[id^="omniq-"]')); } catch (e) { return false; }
+		}
+
+		function interactiveAncestor(node) {
+			var n = node, d = 0;
+			while (n && n !== document.body && n !== document.documentElement && d < 8) {
+				if (inOmniq(n)) { return null; }
+				var tag = n.tagName;
+				if (tag === 'BUTTON' || tag === 'A' ||
+					(n.getAttribute && (n.getAttribute('role') === 'button' || n.hasAttribute('onclick')))) {
+					return n;
+				}
+				n = n.parentElement;
+				d++;
+			}
+			// fallback: cursor:pointer, shallower depth so we never grab big containers
+			n = node; d = 0;
+			while (n && n !== document.body && d < 5) {
+				if (inOmniq(n)) { return null; }
+				var cp = false;
+				try { cp = getComputedStyle(n).cursor === 'pointer'; } catch (e) {}
+				if (cp) { return n; }
+				n = n.parentElement;
+				d++;
+			}
+			return null;
+		}
+
+		function onDown(ev) {
+			if (drag || press) { return; }
+			if (ev.pointerType === 'mouse' && ev.button !== 0) { return; }
+			var el = interactiveAncestor(ev.target);
+			if (!el) { return; }
+			press = { startX: ev.clientX, startY: ev.clientY, lastX: ev.clientX, lastY: ev.clientY, el: el, timer: null };
+			press.timer = setTimeout(function () {
+				if (press) { startDrag(press.el, press.lastX, press.lastY); }
+			}, LONG_PRESS_MS);
+		}
+
+		function onMove(ev) {
+			if (press && !drag) {
+				press.lastX = ev.clientX;
+				press.lastY = ev.clientY;
+				var dx = ev.clientX - press.startX;
+				var dy = ev.clientY - press.startY;
+				if (dx * dx + dy * dy > MOVE_CANCEL_PX * MOVE_CANCEL_PX) {
+					clearTimeout(press.timer);
+					press = null; // moved before the long-press fired -> normal interaction
+				}
+				return;
+			}
+			if (!drag) { return; }
+			ev.preventDefault();
+			drag.ghost.style.left = (ev.clientX + 12) + 'px';
+			drag.ghost.style.top = (ev.clientY + 12) + 'px';
+			var over = isOverWindow(ev.clientX, ev.clientY);
+			if (over !== dragOver) {
+				dragOver = over;
+				if (win) { win.classList.toggle('omniq-over', over); }
+			}
+		}
+
+		function endDragVisuals() {
+			if (drag && drag.ghost && drag.ghost.parentNode) { drag.ghost.parentNode.removeChild(drag.ghost); }
+			if (win) { win.classList.remove('omniq-over'); win.classList.remove('omniq-droptarget'); }
+			document.documentElement.classList.remove('omniq-selectoff');
+			dragOver = false;
+		}
+
+		function onUp(ev) {
+			if (press) { clearTimeout(press.timer); press = null; }
+			if (!drag) { return; }
+			var dropped = isOverWindow(ev.clientX, ev.clientY);
+			var d = drag;
+			drag = null;
+			endDragVisuals();
+			justDragged = Date.now();
+			if (dropped) { addItem(d.el, d.fp, d.name); }
+		}
+
+		function onCancel() {
+			if (press) { clearTimeout(press.timer); press = null; }
+			if (drag) { drag = null; endDragVisuals(); }
+		}
+
+		function startDrag(el, x, y) {
+			var name = labelFor(el);
+			var fp = fpFor(el);
+			var ghost = document.createElement('div');
+			ghost.id = 'omniq-ghost';
+			ghost.textContent = name;
+			ghost.style.left = (x + 12) + 'px';
+			ghost.style.top = (y + 12) + 'px';
+			(document.body || document.documentElement).appendChild(ghost);
+			press = null;
+			drag = { el: el, fp: fp, name: name, ghost: ghost };
+			if (win) { win.classList.add('omniq-droptarget'); }
+			document.documentElement.classList.add('omniq-selectoff');
+		}
+
+		function isOverWindow(x, y) {
+			if (!win) { return false; }
+			var r = win.getBoundingClientRect();
+			return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+		}
+
+		/* ---------- the tick ---------- */
+		function slotRow(i) {
+			if (!slotsHost || !slotsHost.children) { return null; }
+			return slotsHost.children[i] || null;
+		}
+		function markRow(row, cls) {
+			if (!row) { return; }
+			row.classList.add(cls);
+			setTimeout(function () { row.classList.remove(cls); }, 1300);
+		}
+		function tickStep(list, i, manual) {
+			if (i >= list.length) {
+				lastTickAt = Date.now();
+				ticking = false;
+				tickClock();
+				if (manual) { flashFoot('tick now: ' + lastCounts.ok + ' fired · ' + lastCounts.miss + ' missed · ' + lastCounts.err + ' errored', 4000); }
+				return;
+			}
+			var item = list[i];
+			var el = resolveFp(item.fp, item.el);
+			var row = slotRow(i);
+			if (!el) {
+				lastCounts.miss++;
+				markRow(row, 'omniq-miss');
+			} else {
+				item.el = el;
+				try { el.click(); lastCounts.ok++; markRow(row, 'omniq-ok'); }
+				catch (e) { lastCounts.err++; markRow(row, 'omniq-err'); }
+			}
+			setTimeout(function () { tickStep(list, i + 1, manual); }, STAGGER_MS);
+		}
+		function tickAll(manual) {
+			if (ticking) { return; }
+			ticking = true;
+			// reschedule from this tick's start: the countdown always reflects the
+			// next fire, and a manual tick resets the 60 s window too
+			nextTickAt = Date.now() + TICK_MS;
+			if (tickTimer) { clearTimeout(tickTimer); }
+			tickTimer = setTimeout(function () { tickAll(false); }, TICK_MS);
+			lastCounts = { ok: 0, miss: 0, err: 0 };
+			tickStep(slots.slice(), 0, !!manual);
+		}
+
+		/* ---------- public api (console + harnesses) ---------- */
+		var api = {
+			tick: function () { tickAll(true); },
+			state: function () {
+				return {
+					slots: slots.length,
+					names: slots.map(function (it) { return it.name; }),
+					locked: locked,
+					lastTick: lastTickAt || null,
+					nextTickIn: nextTickAt ? Math.max(0, Math.ceil((nextTickAt - Date.now()) / 1000)) : null,
+					tickMs: TICK_MS,
+					lastCounts: lastCounts
+				};
+			}
+		};
+		window.__omniq = api;
+		try { W.__omniq = api; } catch (e) {}
+
+		/* ---------- global listeners ---------- */
+		document.addEventListener('pointerdown', onDown, true);
+		document.addEventListener('pointermove', onMove, true);
+		document.addEventListener('pointerup', onUp, true);
+		document.addEventListener('pointercancel', onCancel, true);
+		// a long-press drag must not also fire the button's own click
+		document.addEventListener('click', function (ev) {
+			if (Date.now() - justDragged < 300) {
+				ev.stopPropagation();
+				ev.preventDefault();
+				justDragged = 0;
+			}
+		}, true);
+		// native HTML5 drag (links/images) would steal the pointer mid-gesture
+		document.addEventListener('dragstart', function (ev) {
+			if (press || drag) { ev.preventDefault(); }
+		}, true);
+		document.addEventListener('selectstart', function (ev) {
+			if (drag) { ev.preventDefault(); }
+		}, true);
+
+		/* ---------- init ---------- */
+		function init() {
+			loadState();
+			buildUI();
+			renderSlots();
+			applyPos();
+			updateLockBtn();
+			updateFoot();
+			nextTickAt = Date.now() + TICK_MS;
+			tickTimer = setTimeout(function () { tickAll(false); }, TICK_MS);
+			setInterval(tickClock, 1000);
+			tickClock();
+		}
+		if (document.readyState === 'loading') {
+			document.addEventListener('DOMContentLoaded', init);
+		} else {
+			init();
+		}
+	} catch (e) {
+		try { console.warn('[AD2460 no-anim] omni-queue failed to start:', e); } catch (e2) {}
+	}
 })();

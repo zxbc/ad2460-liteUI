@@ -47,12 +47,41 @@ load, and `window.__noAnimDiag()` can be called anytime. Key fields:
   is working**
 - `fxSource` / `fxPresent` / `hooks` / `nukeStylePresent` — per-mechanism state
 
+## OMNI-QUEUE (v2.4.0)
+
+A floating 10-slot action queue, for putting recurring UI actions on a timer:
+
+- **Add:** hold any interface button in the game for ~½ s and drag it onto the
+  window (a ghost pill follows the cursor; the window highlights). Items are
+  FIFO — they always land in the next free slot, no matter where you drop them.
+  `<button>`, `<a>`, `[role=button]` and `cursor:pointer` elements are all
+  pickable; the slot shows the button's own label.
+- **Tick:** every 60 s the queue walks slots 1→10 and clicks each registered
+  element — which executes whatever that button does, a navigation switch or
+  its server call (the game's handlers funnel into `api.get/post/put/del`).
+  The footer shows a live **"tick in Ns"** countdown that resets on every tick;
+  manual tick from the console: `__omniq.tick()`.
+- **Manage:** `×` removes one item (queue compacts), `clear all` empties it.
+  Attempts are made without discrimination — an element that can't be found is
+  marked (amber flash) and stays in the queue for you to remove; the tick
+  summary shows fired/missed/errored counts.
+- **Window:** drag it anywhere by the header; the `unlocked/locked` button
+  freezes the position (defaults to unlocked). Slots, position and lock state
+  persist across reloads (localStorage).
+
+Element identity survives the game's re-renders via a fingerprint (tag + id +
+first class + text), re-resolved on every tick. Works from either injection
+world (page or content-script) — it's pure shared-DOM code. Limitations:
+buttons inside same-page iframes aren't reachable, and replay is a plain
+`el.click()` (a button needing a mousedown-first gesture or a confirmation
+dialog will just be attempted/opened, not completed).
+
 ## Repo layout
 
 ```
-ad2460-no-anim.user.js   the userscript (v2.3.0) — install this
+ad2460-no-anim.user.js   the userscript (v2.4.0) — install this
 docs/animation-system.md how the game animates + the full fix history
-test/                    four headless-Chromium harnesses + probes
+test/                    five headless-Chromium harnesses + probes
   └── README.md          what each harness proves, how to run them
 ```
 
