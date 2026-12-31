@@ -11,7 +11,7 @@ omni-queue harness. All output JSON on stdout.
 | `run-ext-test.cjs` | Cross-world mechanism: a **real MV3 extension** (content script = isolated world) sees the page's WAAPI animation via `getAnimations()`, `finish()` jumps it to the end state, and the page-world `onfinish` fires | no |
 | `run-sweep-test.cjs` | The sweep path (the CSP/content-script scenario): animations created via the `Animation` constructor — which **bypasses** the userscript's `Element.prototype.animate` hook, so they genuinely run — are ended by `document.getAnimations()`+`finish()`; baseline poll and interaction burst both work; `animationsFinished` climbs | no |
 | `cascade-probe.cjs` | Empirical basis for the CSS-nuke choice: CSS `!important` overrides a running WAAPI animation; inline-style forcing does not | no |
-| `run-omniq-test.cjs` | OMNI-QUEUE: window renders 10 slots; normal quick clicks still fire handlers without registering; long-press drags of `<button>` / `[role=button]` / `cursor:pointer` divs register FIFO (drop aimed at slot 7 lands in slot 2); `×` removes and compacts; lock blocks header-drag, unlock allows it; tick replays slots 1→N in order via clicks; `clear all` empties; footer countdown decrements in real time and resets to 60 s on tick; queue + position persist across reload. **Labels:** drop-probe captures the button's server call (`POST /api/facilities/upgrade` + body) with the api client provably restored and zero probe calls reaching the network; inline-`onclick` attribute fallback; location-descriptive labels (`homeworld › speed up › COLLECT`) for call-less buttons. **Tooltips:** custom `#omniq-tip` div only (zero native `title` attrs on slot rows); hidden right after a drop, through the probe's re-render, and on mouseleave — cannot stick; no "why no call" warning strings anywhere visible; source button's native title blanked during drag+probe and restored after | no |
+| `run-omniq-test.cjs` | OMNI-QUEUE: window renders 10 slots; normal quick clicks still fire handlers without registering; long-press drags of `<button>` / `[role=button]` / `cursor:pointer` divs register FIFO (drop aimed at slot 7 lands in slot 2); `×` removes and compacts; lock blocks header-drag, unlock allows it; tick replays slots 1→N in order via clicks; `clear all` empties; footer countdown decrements in real time and resets to 60 s on tick; queue + position persist across reload. **Labels:** drop-probe captures the button's server call (`POST /api/facilities/upgrade` + body) with the api client provably restored and zero probe calls reaching the network; inline-`onclick` attribute fallback; location-descriptive labels (`homeworld › speed up › COLLECT`) for call-less buttons. **Tooltips:** custom `#omniq-tip` div only (zero native `title` attrs on slot rows); hidden right after a drop, through the probe's re-render, and on mouseleave — cannot stick; no "why no call" warning strings anywhere visible; source button's native title blanked during drag+probe and restored after. **Minimize:** `–` collapses the window to just the header row (slots/footer hidden), `▢` restores; the state persists across reload | no |
 
 ## Prerequisites
 
@@ -68,8 +68,10 @@ node test/run-omniq-test.cjs    # expect: slotsRendered 10; countdown "tick in 6
                                 #         skipped" text anywhere visible); tipAfterDrop null +
                                 #         tipAfterRender "none" + hiddenAfterLeave "none" (the
                                 #         tooltip can't stick); titleBlankedDuringProbe true +
-                                #         titleRestored "Fixture tooltip"; afterReload keeps the
-                                #         queued item; pageErrors []
+                                #         titleRestored "Fixture tooltip"; minimized: head only
+                                #         (slots/foot hidden), height collapses (359.5→30), ▢
+                                #         restores; minimized state persists across reload;
+                                #         afterReload keeps the queued item; pageErrors []
 ```
 
 Every harness exits non-zero with a JSON `{error: …}` when its prerequisites

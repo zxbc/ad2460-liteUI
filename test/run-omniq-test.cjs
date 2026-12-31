@@ -151,6 +151,26 @@ async function slotRows(p) {
 		const afterUnlocked = await p.locator('#omniq-win').boundingBox();
 		out.unlockedMoveDx = Math.round(afterUnlocked.x - before.x);
 
+		// 7b) minimize: collapse to just the top (header) row; restore brings it back
+		const hFull = afterUnlocked.height;
+		await p.click('#omniq-min');
+		await p.waitForTimeout(60);
+		const hMin = (await p.locator('#omniq-win').boundingBox()).height;
+		out.minimized = {
+			headVisible: await p.locator('#omniq-head').isVisible(),
+			slotsVisible: await p.locator('#omniq-slots').isVisible(),
+			footVisible: await p.locator('#omniq-foot').isVisible(),
+			fullHeight: hFull,
+			minHeight: hMin,
+			collapsed: hMin < hFull,
+			btnLabel: await p.locator('#omniq-min').textContent()
+		};
+		await p.click('#omniq-min'); // restore
+		await p.waitForTimeout(60);
+		out.minimized.restoredSlotsVisible = await p.locator('#omniq-slots').isVisible();
+		out.minimized.restoredFootVisible = await p.locator('#omniq-foot').isVisible();
+		out.minimized.restoredHeight = (await p.locator('#omniq-win').boundingBox()).height;
+
 		// 8) tick: replays slots 1→N in order via el.click()
 		await p.evaluate(() => { window.__order.length = 0; });
 		await p.evaluate(() => window.__omniq.tick());
@@ -272,6 +292,20 @@ async function slotRows(p) {
 		await p.waitForSelector('#omniq-win', { timeout: 5000 });
 		await p.waitForTimeout(200);
 		out.afterReload = { rows: (await slotRows(p)).filter(r => r.filled).map(r => r.name), diagOmniq: await p.evaluate(() => (window.__noAnimDiag && window.__noAnimDiag().omniq) || null) };
+
+		// 10b) minimized state persists across reload too
+		await p.click('#omniq-min');
+		await p.reload();
+		await p.waitForSelector('#omniq-win', { timeout: 5000 });
+		await p.waitForTimeout(200);
+		out.minimizedPersisted = {
+			slotsVisible: await p.locator('#omniq-slots').isVisible(),
+			headVisible: await p.locator('#omniq-head').isVisible(),
+			btnLabel: await p.locator('#omniq-min').textContent(),
+			stateMinimized: await p.evaluate(() => window.__omniq.state().minimized),
+			queueSurvived: await p.evaluate(() => window.__omniq.state().slots)
+		};
+		await p.click('#omniq-min'); // restore
 
 		out.pageErrors = errs;
 	} finally {

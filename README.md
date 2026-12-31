@@ -92,7 +92,9 @@ A floating 10-slot action queue, for putting recurring UI actions on a timer:
   marked (amber flash) and stays in the queue for you to remove; the tick
   summary shows fired/missed/errored counts.
 - **Window:** drag it anywhere by the header; the `unlocked/locked` button
-  freezes the position (defaults to unlocked). Slots, position and lock state
+  freezes the position (defaults to unlocked); the `–` button minimizes the
+  window to just its top (header) row — the 60 s tick keeps running while it
+  is collapsed, and `▢` restores it. Slots, position, lock and minimized state
   persist across reloads (localStorage).
 
 Element identity survives the game's re-renders via a fingerprint (tag + id +

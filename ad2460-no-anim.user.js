@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AD2460 — Disable UI animations
 // @namespace    https://www.ad2460.com/
-// @version      2.5.1
+// @version      2.6.0
 // @description  Kills every AD2460 UI animation (panels/slides/fades appear instantly) + adds the OMNI-QUEUE: a floating window with 10 slots — drag any interface button into it and the queued actions are replayed once per minute, with a live countdown and descriptive slot labels (the button's real server call, or its location on the page).
 // @author       a3dess
 // @match        https://www.ad2460.com/*
@@ -55,7 +55,7 @@
 (function () {
 	'use strict';
 
-	var VERSION = '2.5.1';
+	var VERSION = '2.6.0';
 
 	/* ---------- 0. target window + load diagnostics ---------- */
 
@@ -559,6 +559,7 @@
 		/* ---------- state ---------- */
 		var slots = [];       // {name, label, call, noCall, fp:{tag,id,cls0,text}, el:(live ref, memory only)}
 		var locked = false;
+		var minimized = false; // collapsed to the top (header) row; the tick keeps running
 		var pos = null;       // {x,y} in css px; null = default CSS position (right side)
 		var lastTickAt = 0;
 		var lastCounts = { ok: 0, miss: 0, err: 0 };
@@ -566,7 +567,7 @@
 		var nextTickAt = 0;      // ts of the next tick fire; the footer counts down to it
 		var tickTimer = null;
 
-		var win = null, slotsHost = null, footHint = null, footLast = null, lockBtn = null, tip = null;
+		var win = null, slotsHost = null, footHint = null, footLast = null, lockBtn = null, minBtn = null, tip = null;
 
 		function loadState() {
 			try {
@@ -577,6 +578,7 @@
 					slots = s.slots.filter(function (it) { return it && it.fp && it.fp.tag; }).slice(0, SLOT_COUNT);
 				}
 				if (s && typeof s.locked === 'boolean') { locked = s.locked; }
+				if (s && typeof s.minimized === 'boolean') { minimized = s.minimized; }
 				if (s && s.pos && typeof s.pos.x === 'number' && typeof s.pos.y === 'number') { pos = { x: s.pos.x, y: s.pos.y }; }
 			} catch (e) { /* corrupted store -> fresh start */ }
 		}
@@ -585,6 +587,7 @@
 				localStorage.setItem(STORE_KEY, JSON.stringify({
 					slots: slots.map(function (it) { return { name: it.name, label: it.label || null, context: it.context || null, fp: it.fp, call: it.call || null, noCall: it.noCall || null }; }),
 					locked: locked,
+					minimized: minimized,
 					pos: pos
 				}));
 			} catch (e) { /* storage blocked/full */ }
@@ -753,6 +756,7 @@
 			'#omniq-head { display: flex; align-items: center; gap: 6px; padding: 5px 8px;',
 			'  cursor: grab; border-bottom: 1px solid #22303c; user-select: none; -webkit-user-select: none; }',
 			'#omniq-win.omniq-locked #omniq-head { cursor: default; }',
+			'#omniq-win.omniq-min #omniq-slots, #omniq-win.omniq-min #omniq-foot { display: none; }',
 			'#omniq-title { flex: 1; font-weight: 600; font-size: 11px; letter-spacing: 0.08em; color: #8fb8d0; }',
 			'#omniq-head button { background: #16222c; color: #9fb4c2; border: 1px solid #2c3e50; border-radius: 3px;',
 			'  font-size: 10px; padding: 2px 6px; cursor: pointer; font-family: inherit; }',
@@ -884,6 +888,13 @@
 			if (win) { win.classList.toggle('omniq-locked', locked); }
 		}
 
+		function updateMinBtn() {
+			if (!minBtn) { return; }
+			minBtn.textContent = minimized ? '▢' : '–';
+			minBtn.title = minimized ? 'Restore the queue window' : 'Minimize — collapse the queue to the top row';
+			if (win) { win.classList.toggle('omniq-min', minimized); }
+		}
+
 		function applyPos() {
 			if (!win || !pos) { return; }
 			var x = Math.max(4, Math.min((window.innerWidth || 1200) - 80, pos.x));
@@ -920,8 +931,12 @@
 			lockBtn = document.createElement('button');
 			lockBtn.id = 'omniq-lock';
 			lockBtn.type = 'button';
+			minBtn = document.createElement('button');
+			minBtn.id = 'omniq-min';
+			minBtn.type = 'button';
 			hd.appendChild(clearBtn);
 			hd.appendChild(lockBtn);
+			hd.appendChild(minBtn);
 
 			slotsHost = document.createElement('div');
 			slotsHost.id = 'omniq-slots';
@@ -949,6 +964,7 @@
 			hd.addEventListener('pointerdown', onHeadDown);
 			clearBtn.addEventListener('click', function (ev) { ev.stopPropagation(); clearAll(); });
 			lockBtn.addEventListener('click', function (ev) { ev.stopPropagation(); toggleLock(); });
+			minBtn.addEventListener('click', function (ev) { ev.stopPropagation(); toggleMinimize(); });
 		}
 
 		/* ---------- queue mutations ---------- */
@@ -971,6 +987,11 @@
 			updateLockBtn();
 			saveState();
 			flashFoot(locked ? 'window locked' : 'window unlocked', 1500);
+		}
+		function toggleMinimize() {
+			minimized = !minimized;
+			updateMinBtn();
+			saveState();
 		}
 		function addItem(el, fp, name) {
 			if (slots.length >= SLOT_COUNT) {
@@ -1340,6 +1361,7 @@
 					slots: slots.length,
 					names: slots.map(function (it) { return it.name; }),
 					locked: locked,
+					minimized: minimized,
 					lastTick: lastTickAt || null,
 					nextTickIn: nextTickAt ? Math.max(0, Math.ceil((nextTickAt - Date.now()) / 1000)) : null,
 					tickMs: TICK_MS,
@@ -1379,6 +1401,7 @@
 			renderSlots();
 			applyPos();
 			updateLockBtn();
+			updateMinBtn();
 			updateFoot();
 			nextTickAt = Date.now() + TICK_MS;
 			tickTimer = setTimeout(function () { tickAll(false); }, TICK_MS);
