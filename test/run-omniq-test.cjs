@@ -112,8 +112,33 @@ const PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>omniq fixt
 </script>
 </body></html>`;
 
+// Phase-2 page (v2.9.1 reload test): two IDENTICAL buttons in different
+// panels — the decoy first in DOM order. After a refresh a queued item's
+// live element reference is gone, so resolution must pick the right button
+// from the fingerprint's panel context (nearest ancestor id), not
+// first-match-in-DOM.
+const PAGE2 = `<!doctype html><html><head><meta charset="utf-8"><title>omniq phase2</title></head><body>
+<div id="decoy_panel" style="margin:10px;padding:8px;border:1px dashed #345">
+  <div class="btnX" style="cursor:pointer"><span class="btntext">UPGRADE</span></div>
+</div>
+<div id="target_panel" style="margin:10px;padding:8px;border:1px dashed #345">
+  <div class="btnX" style="cursor:pointer"><span class="btntext">UPGRADE</span></div>
+</div>
+<script>
+  window.__counters = {};
+  window.__order = [];
+  window.__fire = function (name) {
+    window.__counters[name] = (window.__counters[name] || 0) + 1;
+    window.__order.push(name);
+  };
+  document.querySelector('#decoy_panel .btnX').onclick = function () { window.__fire('DECOY UPGRADE'); };
+  document.querySelector('#target_panel .btnX').onclick = function () { window.__fire('RIGHT UPGRADE'); };
+</script>
+</body></html>`;
+
 // /api/* routes: 200 {data:{}} by default, 400 for paths containing 'fail'
 // (the fixture api does real fetches there so Resource Timing sees them)
+let phase = 1;
 const server = http.createServer((req, res) => {
 	if (req.url.indexOf('/api/') === 0) {
 		const fail = req.url.indexOf('fail') !== -1;
@@ -122,7 +147,7 @@ const server = http.createServer((req, res) => {
 		return;
 	}
 	res.writeHead(200, { 'Content-Type': 'text/html' });
-	res.end(PAGE);
+	res.end(phase === 2 ? PAGE2 : PAGE);
 });
 
 async function longPressDrag(p, srcSel, dropX, dropY) {
@@ -441,6 +466,7 @@ async function slotRows(p) {
 		await p.waitForTimeout(2900); // 4 steps (480 ms) + classify (1300 ms) + removal flash (700 ms)
 		out.detection = {
 			outcomes: await p.evaluate(() => window.__omniq.state().lastOutcomes),
+			lastItems: await p.evaluate(() => window.__omniq.state().lastItems),
 			slots: await p.evaluate(() => window.__omniq.state().slots),
 			rows: (await slotRows(p)).filter(r => r.filled).map(r => r.name),
 			order: await p.evaluate(() => window.__order.slice()),
@@ -451,6 +477,54 @@ async function slotRows(p) {
 		await p.click('#omniq-clear');
 		await p.waitForTimeout(60);
 		out.afterClearAll = { filled: (await slotRows(p)).filter(r => r.filled).length, state: await p.evaluate(() => window.__omniq.state().slots) };
+
+		// 9b) v2.9.1 reload resolution: two IDENTICAL id-less buttons in
+		//     different panels (PAGE2: #decoy_panel FIRST in DOM, #target_panel
+		//     second; both .btnX > span.btntext "UPGRADE"). After a reload the
+		//     live element ref is gone, so the fingerprint's ancestor id (aid)
+		//     must pick the RIGHT button — the old first-match-in-DOM search
+		//     would click the decoy. Also documents the old behaviour with aid
+		//     stripped, proving why the field matters.
+		phase = 2;
+		await p.reload();
+		await p.waitForSelector('#target_panel .btnX', { timeout: 5000 });
+		await p.waitForTimeout(150);
+		const wP2 = await p.locator('#omniq-win').boundingBox();
+		await longPressDrag(p, '#target_panel .btnX .btntext', wP2.x + wP2.width / 2, wP2.y + wP2.height / 2);
+		await p.waitForTimeout(500); // drop probe settles (no page api here -> fallback label)
+		out.aidFp = await p.evaluate(() => {
+			const s = JSON.parse(localStorage.getItem('ad2460-liteUI.omniq.v1'));
+			return s.slots[0] ? s.slots[0].fp : null;
+		});
+		// reload WITH aid -> the tick must click the target, not the decoy
+		await p.reload();
+		await p.waitForSelector('#target_panel .btnX', { timeout: 5000 });
+		await p.waitForTimeout(150);
+		await p.evaluate(() => { window.__order.length = 0; });
+		await p.evaluate(() => window.__omniq.tick());
+		await p.waitForTimeout(400);
+		out.aidTickOrder = await p.evaluate(() => window.__order.slice());
+		// strip aid (simulates a pre-v2.9.1 saved item) -> old first-match
+		// behaviour: the decoy panel comes first in DOM, so the DECOY fires
+		await p.evaluate(() => {
+			const k = 'ad2460-liteUI.omniq.v1';
+			const s = JSON.parse(localStorage.getItem(k));
+			if (s.slots[0] && s.slots[0].fp) { delete s.slots[0].fp.aid; }
+			localStorage.setItem(k, JSON.stringify(s));
+		});
+		await p.reload();
+		await p.waitForSelector('#target_panel .btnX', { timeout: 5000 });
+		await p.waitForTimeout(150);
+		await p.evaluate(() => { window.__order.length = 0; });
+		await p.evaluate(() => window.__omniq.tick());
+		await p.waitForTimeout(400);
+		out.noAidTickOrder = await p.evaluate(() => window.__order.slice());
+		// clean up: empty queue, back to phase 1
+		await p.click('#omniq-clear');
+		await p.waitForTimeout(60);
+		phase = 1;
+		await p.reload();
+		await p.waitForSelector('#omniq-win', { timeout: 5000 });
 
 		// 10) persistence: queue one item, reload, it must come back.
 		//     v2.9.0: the slider interval persists too (set to 3 min here).
@@ -468,6 +542,13 @@ async function slotRows(p) {
 			ticking: await p.evaluate(() => document.getElementById('omniq-win').classList.contains('omniq-ticking')),
 			diagOmniq: await p.evaluate(() => (window.__noAnimDiag && window.__noAnimDiag().omniq) || null)
 		};
+		// v2.9.1 regression: the RELOADED item must actually activate on the
+		// next tick — the reported bug was "labels come back but the item
+		// doesn't fire". Manual tick, single item -> fires immediately.
+		await p.evaluate(() => { window.__order.length = 0; });
+		await p.evaluate(() => window.__omniq.tick());
+		await p.waitForTimeout(350);
+		out.afterReload.tickOrder = await p.evaluate(() => window.__order.slice());
 
 		// 10b) minimized state persists across reload too
 		await p.click('#omniq-min');

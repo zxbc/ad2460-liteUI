@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AD2460 — Disable UI animations
 // @namespace    https://www.ad2460.com/
-// @version      2.9.0
+// @version      2.9.1
 // @description  Kills every AD2460 UI animation (panels/slides/fades appear instantly) + adds the OMNI-QUEUE: a floating window with 10 slots — drag any interface button into it and the queued actions are replayed on your chosen interval (slider 0–10 min; 0 pauses), with a live countdown, descriptive slot labels, and automatic removal of items whose tick activation succeeded.
 // @author       a3dess
 // @match        https://www.ad2460.com/*
@@ -55,7 +55,7 @@
 (function () {
 	'use strict';
 
-	var VERSION = '2.9.0';
+	var VERSION = '2.9.1';
 
 	/* ---------- 0. target window + load diagnostics ---------- */
 
@@ -505,8 +505,12 @@
  *
  * Works from either injection world (page or isolated content-script): it is
  * pure shared-DOM code. Element identity survives re-renders via a
- * fingerprint (tag + id + first class + text), re-resolved on every tick;
- * queue contents, window position and lock state persist in localStorage.
+ * fingerprint (tag + id + first class + text + the nearest ancestor id —
+ * the panel context, v2.9.1), re-resolved on every tick; after a page reload
+ * the resolution prefers a candidate from the SAME panel context, so
+ * identically-named buttons in different panels can't be confused. Queue
+ * contents, window position, lock state and the tick interval persist in
+ * localStorage.
  *
  * Slot labels carry the button's SERVER CALL when it can be discovered. Every
  * game server call funnels through the global `api` client (get/post/put/del
@@ -600,6 +604,7 @@
 		var lastTickAt = 0;
 		var lastCounts = { ok: 0, miss: 0, err: 0 };
 		var lastOutcomes = null; // {removed, failed, unknown} after the last classified tick
+		var lastItems = [];     // [{name, outcome}] per queued item after the last tick
 		var ticking = false;
 		var tickMin = 1;         // tick interval in minutes (v2.9.0): 0 = paused, 1..10
 		var nextTickAt = 0;      // ts of the next tick fire; 0 = paused; the footer counts down to it
@@ -646,12 +651,30 @@
 			return t.length > 28 ? t.slice(0, 27) + '…' : t;
 		}
 
+		/* nearest ancestor with an id (within 8 hops) — the button's panel
+		   context. Captured into the fingerprint (v2.9.1) so that AFTER A PAGE
+		   RELOAD — when the live element reference is gone and resolution falls
+		   back to a DOM search — identical buttons in different panels
+		   (#devcost vs #rescost vs #faccost …) can be told apart. The old
+		   search was first-match-in-DOM over tag+text+first-class, which could
+		   click the WRONG button (or miss) when several matched. */
+		function ancestorId(el) {
+			var n = el.parentElement, d = 0;
+			while (n && n !== document.body && n !== document.documentElement && d < 8) {
+				if (n.id) { return n.id; }
+				n = n.parentElement;
+				d++;
+			}
+			return null;
+		}
+
 		function fpFor(el) {
 			var cls = (typeof el.className === 'string' ? el.className.trim() : '') || '';
 			return {
 				tag: el.tagName,
 				id: el.id || null,
 				cls0: cls ? cls.split(/\s+/)[0] : null,
+				aid: ancestorId(el),
 				text: normText(el.textContent || '').slice(0, 60) || null
 			};
 		}
@@ -678,6 +701,15 @@
 			}
 			var cands = [];
 			try { cands = document.querySelectorAll((fp.tag || '*').toLowerCase()); } catch (e) {}
+			// v2.9.1: prefer a strict match from the SAME panel context (the
+			// ancestor id captured at drag time) before falling back to
+			// first-match-in-DOM. Old fingerprints without `aid` skip this and
+			// resolve exactly as before — such items may need one re-add.
+			if (fp.aid) {
+				for (var a = 0; a < cands.length; a++) {
+					if (ancestorId(cands[a]) === fp.aid && looksLike(cands[a], fp, true)) { return cands[a]; }
+				}
+			}
 			for (var pass = 0; pass < 2; pass++) {
 				for (var i = 0; i < cands.length; i++) {
 					if (looksLike(cands[i], fp, pass === 0)) { return cands[i]; }
@@ -1581,7 +1613,16 @@
 			if (!run || run.classified) { return; }
 			if (tickRun && tickRun !== run) { return; } // a newer tick superseded this one
 			run.classified = true;
-			if (!hasTiming) { return; } // blind: keep everything (old behaviour)
+			// per-item record for __omniq.state().lastItems: what each queued
+			// item did this tick — 'miss'/'err' from the click, then the
+			// classified outcome ('removed'/'failed'/'unknown') when detection
+			// runs; plain 'ok' when it does not (no Resource Timing)
+			var outcomes = [];
+			for (var q = 0; q < run.items.length; q++) { outcomes[q] = run.results[q] || 'ok'; }
+			if (!hasTiming) {
+				lastItems = run.items.map(function (it, i2) { return { name: it.name, outcome: outcomes[i2] }; });
+				return; // blind: keep everything (old behaviour)
+			}
 
 			var entries = [];
 			try { entries = performance.getEntriesByType('resource') || []; } catch (e) { entries = []; }
@@ -1619,14 +1660,17 @@
 				}
 				if (bad) {
 					summary.failed++;
+					outcomes[s] = 'failed';
 					markRow(slotRow(idx), 'omniq-err');
 				} else if (win.length) {
 					if (!statusMode && box) {
 						// old browser, no responseStatus: the error box is the signal
 						summary.failed++;
+						outcomes[s] = 'failed';
 						markRow(slotRow(idx), 'omniq-err');
 					} else {
 						summary.removed++;
+						outcomes[s] = 'removed';
 						markRow(slotRow(idx), 'omniq-ok');
 						toRemove.push(item);
 					}
@@ -1634,13 +1678,16 @@
 					// no server call, but an error box landed in this step's window:
 					// the action reported a failure itself (client-side check)
 					summary.failed++;
+					outcomes[s] = 'failed';
 					markRow(slotRow(idx), 'omniq-err');
 				} else {
 					summary.unknown++;
+					outcomes[s] = 'unknown';
 					markRow(slotRow(idx), 'omniq-miss');
 				}
 			}
 			lastOutcomes = summary;
+			lastItems = run.items.map(function (it, i2) { return { name: it.name, outcome: outcomes[i2] }; });
 			if (summary.removed + summary.failed + summary.unknown > 0) {
 				flashFoot('tick: ' + summary.removed + ' removed · ' + summary.failed + ' failed · ' + summary.unknown + ' unknown', 4000);
 			}
@@ -1728,6 +1775,7 @@
 					tickMin: tickMin,
 					lastCounts: lastCounts,
 					lastOutcomes: lastOutcomes,
+					lastItems: lastItems,
 					detection: hasTiming
 				};
 			}

@@ -117,8 +117,11 @@ A floating 10-slot action queue, for putting recurring UI actions on a timer:
     stays;
   - **unknown** (no call and no error — navigation, dialog-gated) → amber
     flash, item stays;
-  - the footer flashes a summary (`tick: 1 removed · 2 failed · 1 unknown`)
-    and `__omniq.state().lastOutcomes` exposes the counts. Without Resource
+  - the footer flashes a summary (`tick: 1 removed · 2 failed · 1 unknown`);
+    `__omniq.state().lastOutcomes` exposes the counts, and
+    `__omniq.state().lastItems` a per-item list (`[{name, outcome}]` —
+    `removed`/`failed`/`unknown`, or `miss`/`err` when the element could not be
+    clicked at all; populated even without Resource Timing). Without Resource
     Timing the tick keeps the old keep-everything behaviour. Residual risks:
     a poll call landing inside a 120 ms window can flip an otherwise-unknown
     item to success (low probability), and `quiet:true` failures are only
@@ -136,11 +139,18 @@ A floating 10-slot action queue, for putting recurring UI actions on a timer:
   (localStorage).
 
 Element identity survives the game's re-renders via a fingerprint (tag + id +
-first class + text), re-resolved on every tick. Works from either injection
-world (page or content-script) — it's pure shared-DOM code. Limitations:
-buttons inside same-page iframes aren't reachable, and replay is a plain
-`el.click()` (a button needing a mousedown-first gesture or a confirmation
-dialog will just be attempted/opened, not completed).
+first class + text + the nearest ancestor id — the button's panel context),
+re-resolved on every tick. After a page reload the resolution prefers a
+candidate from the **same panel context**, so identically-named buttons in
+different panels (e.g. `#devcost` vs `#rescost` vs `#faccost`, all holding
+`.costbutton`/`.buttontext` with the same text) can't be confused — the old
+first-match-in-DOM search could click the wrong one or miss. Works from either
+injection world (page or content-script) — it's pure shared-DOM code. Note:
+items saved **before v2.9.1** have no panel context and resolve the old way —
+re-add them once after updating. Limitations: buttons inside same-page iframes
+aren't reachable, and replay is a plain `el.click()` (a button needing a
+mousedown-first gesture or a confirmation dialog will just be attempted/opened,
+not completed).
 
 ## Repo layout
 
