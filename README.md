@@ -55,7 +55,25 @@ A floating 10-slot action queue, for putting recurring UI actions on a timer:
   window (a ghost pill follows the cursor; the window highlights). Items are
   FIFO — they always land in the next free slot, no matter where you drop them.
   `<button>`, `<a>`, `[role=button]` and `cursor:pointer` elements are all
-  pickable; the slot shows the button's own label.
+  pickable.
+- **Labels:** each slot is labelled with the most descriptive thing about the
+  button:
+  - its **real server call**, when discoverable — e.g. `POST /api/facilities/upgrade`.
+    On drop the script *probes* the button: it patches the game's global `api`
+    client, clicks once, intercepts the first request with a never-resolving
+    promise (the handler's callbacks never run on probe data and nothing
+    reaches the network), and restores the client after 400 ms. Buttons whose
+    inline `onclick` attribute exposes an api call are read statically instead.
+  - else a **location description** built from the DOM — "section › panel ›
+    button", e.g. `homeworld › speed up › COLLECT` — from generic heuristics
+    (identifying containers by tag/id/class, nearest heading), so it works even
+    when no call can be captured.
+  The tooltip always shows button + location + call (or why there is none).
+  Caveats: the drop probe runs the handler's synchronous pre-call steps (a
+  confirm dialog may open; the intercepted call itself never executes), and in
+  the isolated content-script world (Firefox + Violentmonkey under the site's
+  CSP) the probe can't reach the game's `api` — labels fall back to the
+  location description there.
 - **Tick:** every 60 s the queue walks slots 1→10 and clicks each registered
   element — which executes whatever that button does, a navigation switch or
   its server call (the game's handlers funnel into `api.get/post/put/del`).

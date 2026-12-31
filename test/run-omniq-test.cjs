@@ -19,6 +19,16 @@ const PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>omniq fixt
 <div id="role-btn" class="fakebtn" role="button" tabindex="0">CIRCLE PANEL</div>
 <div id="ptr-div" class="fakebtn" style="cursor:pointer">UPGRADE</div>
 <button id="btn-nav" class="fakebtn">MISSIONS</button>
+<button id="btn-upg" class="fakebtn">UPG FACILITY</button>
+<button id="btn-attr" class="fakebtn" onclick="api.post('/attr-fallback')">ATTR CALL</button>
+<button id="btn-navonly" class="fakebtn">NAV ONLY</button>
+<div id="homeworld_content" style="margin:10px;padding:8px;border:1px dashed #345">
+  <div class="settings_header">Facilities</div>
+  <div class="speed_up_dialog">
+    <button id="btn-ctx" class="fakebtn">COLLECT</button>
+    <button id="btn-ctx-empty" class="fakebtn"></button>
+  </div>
+</div>
 <script>
   window.__counters = {};
   window.__order = [];
@@ -30,6 +40,21 @@ const PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>omniq fixt
   document.getElementById('role-btn').onclick = function () { window.__fire('CIRCLE PANEL'); };
   document.getElementById('ptr-div').onclick = function () { window.__fire('UPGRADE'); };
   document.getElementById('btn-nav').onclick = function () { window.__fire('MISSIONS'); };
+  // fake stand-in for the game's global api client (same shape: get/post/put/del)
+  window.__apiCalls = [];
+  window.api = {
+    get: function (p) { window.__apiCalls.push('GET ' + p); return Promise.resolve({ data: {} }); },
+    post: function (p, b) { window.__apiCalls.push('POST ' + p); return Promise.resolve({ data: {} }); },
+    put: function (p, b) { window.__apiCalls.push('PUT ' + p); return Promise.resolve({ data: {} }); },
+    del: function (p) { window.__apiCalls.push('DELETE ' + p); return Promise.resolve({ data: {} }); }
+  };
+  document.getElementById('btn-upg').onclick = function () { window.__fire('UPG FACILITY'); window.api.post('/facilities/upgrade', { id: 3 }); };
+  // the property handler OVERRIDES the inline attribute, so the probe captures
+  // nothing and the attribute fallback must still name the call
+  document.getElementById('btn-attr').onclick = function () { window.__dialogOpened = (window.__dialogOpened || 0) + 1; };
+  document.getElementById('btn-navonly').onclick = function () { window.__fire('NAV ONLY'); };
+  document.getElementById('btn-ctx').onclick = function () { window.__fire('CTX'); };
+  document.getElementById('btn-ctx-empty').onclick = function () { window.__fire('CTX EMPTY'); };
 </script>
 </body></html>`;
 
@@ -135,6 +160,36 @@ async function slotRows(p) {
 			countdownAfterTick: await p.locator('#omniq-last').textContent(),
 			nextTickIn: await p.evaluate(() => window.__omniq.state().nextTickIn)
 		};
+
+		// 8b) server-call detail: probe capture / attribute fallback / no-call
+		async function dragAndWait(sel, ms) {
+			const ww = await p.locator('#omniq-win').boundingBox();
+			await longPressDrag(p, sel, ww.x + ww.width / 2, ww.y + ww.height / 2);
+			await p.waitForTimeout(ms || 800); // probe window is 400 ms + render
+		}
+		await dragAndWait('#btn-upg');       // property handler calls api.post -> probe capture
+		await dragAndWait('#btn-attr');      // attribute has api.post, property overrides it -> attr fallback
+		await dragAndWait('#btn-navonly');   // no api call at all -> label stays
+		out.callDetail = {
+			rows: await p.evaluate(() => Array.from(document.querySelectorAll('#omniq-slots .omniq-slot.filled')).map(r => ({
+				name: r.querySelector('.omniq-name').textContent,
+				title: r.querySelector('.omniq-name').title
+			}))),
+			apiCallsDuringProbes: await p.evaluate(() => window.__apiCalls.slice()),
+			dialogOpened: await p.evaluate(() => window.__dialogOpened || 0)
+		};
+		// probe restoration: the fixture's own api still records calls afterwards
+		await p.evaluate(() => { window.api.post('/restore-check'); });
+		out.callDetail.afterRestore = await p.evaluate(() => window.__apiCalls.slice());
+
+		// 8c) location-descriptive labels: buttons in a titled panel inside a
+		//     section container, with NO server call -> "section › panel › button"
+		await dragAndWait('#btn-ctx');
+		await dragAndWait('#btn-ctx-empty');
+		out.locationLabels = await p.evaluate(() => Array.from(document.querySelectorAll('#omniq-slots .omniq-slot.filled')).slice(-2).map(r => ({
+			name: r.querySelector('.omniq-name').textContent,
+			title: r.querySelector('.omniq-name').title
+		})));
 
 		// 9) clear all
 		await p.click('#omniq-clear');

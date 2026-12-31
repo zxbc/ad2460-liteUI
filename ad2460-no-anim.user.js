@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         AD2460 — Disable UI animations
 // @namespace    https://www.ad2460.com/
-// @version      2.4.0
-// @description  Kills every AD2460 UI animation (panels/slides/fades appear instantly) + adds the OMNI-QUEUE: a floating window with 10 slots — drag any interface button into it and the queued actions are replayed once per minute, with a live countdown to the next tick.
+// @version      2.5.0
+// @description  Kills every AD2460 UI animation (panels/slides/fades appear instantly) + adds the OMNI-QUEUE: a floating window with 10 slots — drag any interface button into it and the queued actions are replayed once per minute, with a live countdown and descriptive slot labels (the button's real server call, or its location on the page).
 // @author       a3dess
 // @match        https://www.ad2460.com/*
 // @match        https://ad2460.com/*
@@ -55,7 +55,7 @@
 (function () {
 	'use strict';
 
-	var VERSION = '2.4.0';
+	var VERSION = '2.5.0';
 
 	/* ---------- 0. target window + load diagnostics ---------- */
 
@@ -504,10 +504,30 @@
  * fingerprint (tag + id + first class + text), re-resolved on every tick;
  * queue contents, window position and lock state persist in localStorage.
  *
+ * Slot labels carry the button's SERVER CALL when it can be discovered. Every
+ * game server call funnels through the global `api` client (get/post/put/del
+ * -> fetch('/api'+path)), so on drop the script PROBES the button: patch the
+ * api methods, click once, record the first request, return a never-resolving
+ * promise (the handler's callbacks never run on probe data, nothing reaches
+ * the network), restore after 400 ms — the slot is then labelled
+ * `METHOD /api/path`. Buttons with an inline onclick attribute exposing an
+ * api call are read statically instead (attribute route works even from the
+ * isolated content-script world).
+ *
+ * When there is no capturable call (navigation buttons, dialog-gated actions,
+ * or no page-world access at all — Firefox + Violentmonkey under the site's
+ * CSP), the slot instead gets a DESCRIPTIVE LOCATION LABEL: the button's own
+ * text with its page context ("section › panel › button"), built from generic
+ * DOM heuristics (identifying containers by tag/id/class, nearest heading)
+ * that work from either world. The tooltip always shows button + location +
+ * call (or why there is none).
+ *
  * Limitations (by design, for now):
  *  - buttons inside same-page iframes are not reachable (no cross-frame drag);
  *  - replay is el.click() — buttons that need a mousedown-first gesture or
  *    confirmation dialog will just open the dialog (attempted, not completed);
+ *  - the drop probe runs the handler's synchronous pre-call steps (a confirm
+ *    dialog may open); the intercepted call itself never reaches the network;
  *  - the 60s tick is fixed; manual tick via __omniq.tick() in the console.
  * ===================================================================== */
 (function omniQueue() {
@@ -535,7 +555,7 @@
 		} catch (e) {}
 
 		/* ---------- state ---------- */
-		var slots = [];       // {name, fp:{tag,id,cls0,text}, el:(live ref, memory only)}
+		var slots = [];       // {name, label, call, noCall, fp:{tag,id,cls0,text}, el:(live ref, memory only)}
 		var locked = false;
 		var pos = null;       // {x,y} in css px; null = default CSS position (right side)
 		var lastTickAt = 0;
@@ -561,7 +581,7 @@
 		function saveState() {
 			try {
 				localStorage.setItem(STORE_KEY, JSON.stringify({
-					slots: slots.map(function (it) { return { name: it.name, fp: it.fp }; }),
+					slots: slots.map(function (it) { return { name: it.name, label: it.label || null, context: it.context || null, fp: it.fp, call: it.call || null, noCall: it.noCall || null }; }),
 					locked: locked,
 					pos: pos
 				}));
@@ -573,9 +593,7 @@
 
 		function labelFor(el) {
 			var t = normText(el.getAttribute('aria-label') || el.getAttribute('title') || el.textContent || '');
-			if (!t) {
-				t = normText(el.id || (typeof el.className === 'string' ? el.className.trim().split(/\s+/)[0] : '') || el.tagName.toLowerCase());
-			}
+			if (!t) { return ''; }
 			return t.length > 28 ? t.slice(0, 27) + '…' : t;
 		}
 
@@ -617,6 +635,110 @@
 				}
 			}
 			return null;
+		}
+
+		/* ---------- location context: describe WHERE a button sits ----------
+		 * Generic DOM heuristics (work from either injection world — the DOM is
+		 * shared): walk up from the button collecting identifying containers
+		 * (sections/panels/dialogs by tag, id or class), take the innermost
+		 * container's heading (or id words), and prefix the outermost section-
+		 * like container's identity. No container -> nearest preceding
+		 * heading-like element. Used to build descriptive labels when the
+		 * button's server call is not (or cannot be) captured.
+		 */
+		var HEADING_SEL = 'h1,h2,h3,h4,h5,h6,[class*="title" i],[class*="header" i],[class*="heading" i],[class*="caption" i]';
+
+		function containerIdentity(n) {
+			var tag = n.tagName;
+			if (tag === 'SECTION' || tag === 'ARTICLE' || tag === 'FIELDSET' || tag === 'DIALOG') { return true; }
+			var idc = n.id || '';
+			var clsc = (typeof n.className === 'string' ? n.className : '') || '';
+			if (/content|section|slide|panel|dialog|popup|modal|shell|overlay|box/i.test(idc)) { return true; }
+			if (/content|section|slide|panel|dialog|popup|modal|shell|overlay|box/i.test(clsc)) { return true; }
+			return false;
+		}
+
+		function containerWords(n) {
+			var src = n.id || (typeof n.className === 'string' ? n.className.trim().split(/\s+/)[0] : '') || '';
+			var words = src.split(/[_\-\s]+/).filter(function (w) {
+				return w && !/^(content|section|slide|panel|dialog|popup|modal|shell|overlay|box|wrapper|container|wrap)$/i.test(w);
+			}).join(' ');
+			return words ? words.slice(0, 30) : null;
+		}
+
+		function headingIn(container, excludeEl) {
+			var els;
+			try { els = container.querySelectorAll(HEADING_SEL); } catch (e) { return null; }
+			for (var i = 0; i < els.length; i++) {
+				var e2 = els[i];
+				if (excludeEl && (e2 === excludeEl || e2.contains(excludeEl))) { continue; }
+				var t = normText(e2.textContent || '');
+				if (t && t.length <= 60) { return t.slice(0, 40); }
+			}
+			return null;
+		}
+
+		function headingPreceded(container, el) {
+			var els;
+			try { els = container.querySelectorAll(HEADING_SEL); } catch (e) { return null; }
+			for (var i = 0; i < els.length; i++) {
+				var e2 = els[i];
+				if (e2 === el || e2.contains(el)) { continue; }
+				if (el.compareDocumentPosition(e2) & Node.DOCUMENT_POSITION_PRECEDING) {
+					var t = normText(e2.textContent || '');
+					if (t && t.length <= 60) { return t.slice(0, 40); }
+				}
+			}
+			return null;
+		}
+
+		function nearestPrecedingHeading(el) {
+			var n = el.parentElement, depth = 0;
+			while (n && n !== document.body && n !== document.documentElement && depth < 6) {
+				var t = headingPreceded(n, el);
+				if (t) { return t; }
+				n = n.parentElement;
+				depth++;
+			}
+			return null;
+		}
+
+		function describeLocation(el) {
+			var chain = []; // identifying containers, innermost first
+			var n = el.parentElement;
+			var depth = 0;
+			while (n && n !== document.body && n !== document.documentElement && depth < 14) {
+				if (inOmniq(n)) { break; }
+				if (containerIdentity(n)) { chain.push(n); }
+				n = n.parentElement;
+				depth++;
+			}
+			if (!chain.length) {
+				return nearestPrecedingHeading(el);
+			}
+			var parts = [];
+			var inner = chain[0];
+			var ht = headingIn(inner, el) || containerWords(inner);
+			if (ht) { parts.push(ht); }
+			if (chain.length > 1) {
+				var outer = chain[chain.length - 1];
+				var ot = null;
+				if (outer.id && /content|section|slide/i.test(outer.id)) { ot = containerWords(outer); }
+				if (!ot) { ot = headingIn(outer, el); }
+				if (!ot) { ot = containerWords(outer); }
+				if (ot && parts.indexOf(ot) === -1) { parts.unshift(ot); }
+			}
+			return parts.length ? parts.join(' › ') : null;
+		}
+
+		function buildDropLabel(label, context) {
+			if (context && label) {
+				var combined = context + ' › ' + label;
+				return combined.length > 44 ? combined.slice(0, 43) + '…' : combined;
+			}
+			if (context) { return context; }
+			if (label) { return label; }
+			return '(unnamed button)';
 		}
 
 		/* ---------- styles (no animations — the nuke would zero them anyway) ---------- */
@@ -673,7 +795,7 @@
 				var name = document.createElement('span');
 				name.className = 'omniq-name';
 				name.textContent = slots[i] ? slots[i].name : '—';
-				if (slots[i]) { name.title = slots[i].name; }
+				if (slots[i]) { name.title = slotTooltip(slots[i]); }
 				row.appendChild(name);
 				if (slots[i]) {
 					var x = document.createElement('button');
@@ -812,10 +934,140 @@
 				return;
 			}
 			// FIFO: always append to the next free slot, wherever it was dropped.
-			slots.push({ name: name, fp: fp, el: el });
+			// The provisional label is already descriptive: the button's own text
+			// with its location context ("section › panel › button"); a captured
+			// server call replaces it when the probe finds one.
+			var context = describeLocation(el);
+			var item = {
+				name: buildDropLabel(name, context),
+				label: name || '(unnamed button)',
+				context: context || null,
+				fp: fp,
+				el: el
+			};
+			slots.push(item);
 			renderSlots();
 			saveState();
-			flashFoot('queued: ' + name, 1800);
+			flashFoot('queued: ' + item.name, 1800);
+			enrichItem(item, el); // async: fill in the server-call detail when discoverable
+		}
+
+		/* ---------- server-call detail (what the button actually does) ----------
+		 * 1. PROBE (needs page-world access — W.api visible): patch the api
+		 *    methods, click the button once, record the first call, return a
+		 *    NEVER-resolving promise so the handler's .then/.catch never run on
+		 *    probe data and nothing reaches the network; restore after 400 ms.
+		 * 2. ATTRIBUTE fallback (both worlds): an inline onclick="...api.x('..
+		 *    '..." attribute is plain DOM data, readable even from the isolated
+		 *    content-script world.
+		 * Neither works -> keep the button label; the tooltip says why.
+		 */
+		var VERBS = { get: 'GET', post: 'POST', put: 'PUT', del: 'DELETE' };
+
+		function pageApi() {
+			try {
+				var a = W.api;
+				if (a && typeof a.get === 'function' && typeof a.post === 'function' &&
+					typeof a.put === 'function' && typeof a.del === 'function') { return a; }
+			} catch (e) {}
+			return null;
+		}
+
+		function safeJson(o) {
+			try { var s = JSON.stringify(o); return (s && s.length > 60) ? s.slice(0, 57) + '…' : s; } catch (e) { return null; }
+		}
+
+		function wirePath(p) { return /^\/api\//.test(p) ? p : '/api' + p; }
+
+		function attrCallInfo(el) {
+			var src = null;
+			try { src = el.getAttribute && el.getAttribute('onclick'); } catch (e) {}
+			if (!src) { return null; }
+			var m = /api\.(get|post|put|del)\s*\(\s*['"`]([^'"`]+)['"`]/.exec(src);
+			if (!m) { return null; }
+			return { method: VERBS[m[1]], path: m[2], body: null, via: 'attr' };
+		}
+
+		function probeCall(el, apiObj, done) {
+			var captured = null;
+			var originals = {};
+			Object.keys(VERBS).forEach(function (k) {
+				if (typeof apiObj[k] === 'function') {
+					originals[k] = apiObj[k];
+					apiObj[k] = function (a, b) {
+						if (!captured) {
+							var method = VERBS[k];
+							captured = {
+								method: method,
+								path: String(a == null ? '' : a),
+								body: (method === 'POST' || method === 'PUT') && b && typeof b === 'object' ? safeJson(b) : null,
+								via: 'probe'
+							};
+						}
+						// never resolves -> the handler's callbacks never run on probe data
+						return new Promise(function () {});
+					};
+				}
+			});
+			probing = true;
+			var settled = false;
+			function finish() {
+				if (settled) { return; }
+				settled = true;
+				Object.keys(originals).forEach(function (k) {
+					try { apiObj[k] = originals[k]; } catch (e) {}
+				});
+				probing = false;
+				done(captured);
+			}
+			try { el.click(); } catch (e) { /* handler threw — still restore */ }
+			setTimeout(finish, 400);
+		}
+
+		function setCallDetail(item, info) {
+			item.call = info;
+			item.noCall = null;
+			item.name = info.method + ' ' + wirePath(info.path);
+			if (slots.indexOf(item) !== -1) { renderSlots(); saveState(); }
+		}
+
+		function setNoCallDetail(item, reason) {
+			item.call = null;
+			item.noCall = reason;
+			if (slots.indexOf(item) !== -1) { renderSlots(); saveState(); }
+		}
+
+		function enrichItem(item, el) {
+			var attrInfo = attrCallInfo(el);
+			var apiObj = pageApi();
+			if (!apiObj) {
+				// isolated content-script world: the game's api client is not reachable
+				if (attrInfo) { setCallDetail(item, attrInfo); }
+				else { setNoCallDetail(item, 'no page-world access — call detail unavailable here'); }
+				return;
+			}
+			if (probing) {
+				if (attrInfo) { setCallDetail(item, attrInfo); }
+				else { setNoCallDetail(item, 'probe skipped — another probe is running'); }
+				return;
+			}
+			probeCall(el, apiObj, function (captured) {
+				if (captured) { setCallDetail(item, captured); }
+				else if (attrInfo) { setCallDetail(item, attrInfo); }
+				else { setNoCallDetail(item, 'no server call captured (navigation-only or dialog-gated)'); }
+			});
+		}
+
+		function slotTooltip(it) {
+			var t = 'button: ' + (it.label || it.name);
+			if (it.context) { t += ' · at: ' + it.context; }
+			if (it.call) {
+				t += ' · ' + it.call.method + ' ' + wirePath(it.call.path) +
+					(it.call.body ? ' · body ' + it.call.body : '') + ' · via ' + it.call.via;
+			} else if (it.noCall) {
+				t += ' · ' + it.noCall;
+			}
+			return t;
 		}
 
 		/* ---------- window dragging (header) ---------- */
@@ -854,6 +1106,7 @@
 		var drag = null;     // {el,fp,name,ghost}
 		var dragOver = false;
 		var justDragged = 0;
+		var probing = false;   // a drop-time server-call probe is running
 
 		function inOmniq(node) {
 			try { return !!(node && node.closest && node.closest('[id^="omniq-"]')); } catch (e) { return false; }
@@ -946,7 +1199,7 @@
 			var fp = fpFor(el);
 			var ghost = document.createElement('div');
 			ghost.id = 'omniq-ghost';
-			ghost.textContent = name;
+			ghost.textContent = name || '(button)';
 			ghost.style.left = (x + 12) + 'px';
 			ghost.style.top = (y + 12) + 'px';
 			(document.body || document.documentElement).appendChild(ghost);
@@ -1030,6 +1283,7 @@
 		document.addEventListener('pointercancel', onCancel, true);
 		// a long-press drag must not also fire the button's own click
 		document.addEventListener('click', function (ev) {
+			if (probing) { return; } // the probe's own programmatic click must reach the handler
 			if (Date.now() - justDragged < 300) {
 				ev.stopPropagation();
 				ev.preventDefault();
